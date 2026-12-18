@@ -3,7 +3,7 @@ from abc import ABC, abstractmethod
 from typing import List, Dict, Any, Optional, Union, Generator, AsyncGenerator
 
 from .memory import BaseMemory
-from .memory.vector_store import VectorStore
+from .vector.base import VectorStore
 
 class BaseAgent(ABC):
     """

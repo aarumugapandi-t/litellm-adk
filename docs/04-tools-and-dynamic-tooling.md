@@ -125,7 +125,7 @@ tool_instance = create_dynamic_tool_instance(spec)
 
 ## 4. Model Context Protocol (MCP) Integration
 
-The LiteLLM ADK provides seamless, declarative integration with external **Model Context Protocol (MCP)** servers across **Stdio** (standard I/O subprocesses) and **SSE** (Server-Sent Events streaming) transports.
+The LiteLLM ADK provides seamless, declarative integration with external **Model Context Protocol (MCP)** servers across **Stdio** (standard I/O subprocesses), **SSE** (Server-Sent Events streaming), and **Streamable HTTP** (`transport="http"`, including **OAuth 2.1 PKCE** authentication) transports.
 
 ### Declarative MCP Configuration (Zero Boilerplate)
 
@@ -152,6 +152,14 @@ agent = Agent(
             "url": "https://mcp.company.internal/sse",
             "headers": {"Authorization": "Bearer YOUR_TOKEN"},
         },
+        # 3. Remote Streamable HTTP MCP Server with OAuth 2.1 PKCE
+        {
+            "name": "indmoney",
+            "transport": "http",
+            "url": "https://mcp.indmoney.com/mcp",
+            "auth_type": "oauth2",
+            "oauth_token_storage": "file",
+        },
     ],
 )
 
@@ -167,8 +175,10 @@ If low-level control or standalone tool discovery is needed, the ADK provides de
 
 - **`StdioMCPClient`**: Communicates with subprocesses via standard input/output JSON-RPC.
 - **`SSEMCPClient`**: Connects to remote streaming endpoints using HTTP Server-Sent Events.
+- **`StreamableHTTPMCPClient`**: Connects to remote `/mcp` endpoints via MCP Streamable HTTP (`httpx.AsyncClient` + optional OAuth 2.1).
+- **`create_mcp_oauth_provider(url, config)`**: Creates an OAuth 2.1 PKCE `httpx.Auth` provider with local loopback callback and persistent `FileTokenStorage` (under `~/.litellm_adk/mcp_oauth/`).
 - **`create_mcp_client(config)`**: Factory automatically resolving the appropriate client from config.
-- **`discover_stdio_mcp_tools(...)`** & **`discover_sse_mcp_tools(...)`**: Direct tool discovery helpers.
+- **`discover_stdio_mcp_tools(...)`**, **`discover_sse_mcp_tools(...)`**, & **`discover_http_mcp_tools(...)`**: Direct tool discovery helpers.
 
 ```python
 from litellm_adk import SSEMCPClient
@@ -179,8 +189,20 @@ async with SSEMCPClient(url="http://localhost:8000/sse") as client:
 ```
 
 For runnable examples, see:
-- [`examples/mcp_agent.py`](file:///d:/KiBO/litellm-adk/examples/mcp_agent.py) (Web search & extraction MCP)
+- [`examples/mcp_agent.py`](file:///d:/KiBO/litellm-adk/examples/mcp_agent.py) (Single-user INDmoney Streamable HTTP + OAuth 2.1 MCP)
+- [`examples/connected_apps_server.py`](file:///d:/KiBO/litellm-adk/examples/connected_apps_server.py) (Multi-tenant FastAPI Connected Apps with encrypted per-user OAuth storage)
 - [`examples/github_mcp_agent.py`](file:///d:/KiBO/litellm-adk/examples/github_mcp_agent.py) (Official GitHub MCP server)
+
+### Multi-Tenant Connected Apps (Per-User OAuth & Isolation)
+
+For multi-user web/API applications where each user must authorize and access only their own external account:
+
+- **`TokenEncryptor`** + **`SQLAlchemyConnectionBackend`** / **`RedisConnectionBackend`**: Encrypts OAuth tokens at rest and keys every connection strictly by `(tenant_id, user_id, app_id)` (with distributed Redis refresh locking).
+- **`ConnectedAppsManager`**: Manages the global app catalog (`ConnectedAppSpec`), web OAuth 2.1 PKCE `start_connect()` / `complete_connect()` / `disconnect()` lifecycle, and a per-user `StreamableHTTPMCPClient` pool.
+- **Run-Scoped Isolation in `Agent`**: Pass `connected_apps=manager` to `Agent` (or `AgentConfig`) and invoke with `user_id=...` / `Session(user_id=...)`. Only that user's `"connected"` apps are resolved into a per-run `ToolRegistry` and `ToolExecutor`, leaving `agent.tool_registry` isolated across concurrent users.
+- **`create_connections_router(manager)`**: Optional FastAPI router (`litellm_adk.create_connections_router` / `litellm_adk.tools.connected_apps_router`) for listing, connecting, OAuth callback handling, and disconnecting apps per user.
+
+For full architectural diagrams, sequence flows, and API walkthroughs, see [**13. MCP Transports, OAuth 2.1 & Connected Apps**](./13-mcp-and-connected-apps.md).
 
 
 

@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 import litellm
 
 from ..exceptions import AgentError, ToolPermissionError
+from ..config.settings import settings
 from ..models.config import ModelConfig
 from ..observability.logger import adk_logger
 from ..tools.dynamic_tool import ASTSecurityValidator, DynamicToolSpec
@@ -24,14 +25,16 @@ class MasterAgentManager:
     """Manages Master Agent configuration and coordinates prompt-driven synthesis."""
 
     def __init__(self):
-        self.model: str = os.environ.get("LITELLM_DEFAULT_MODEL") or "gpt-4o"
+        self.model: str = os.environ.get("LITELLM_DEFAULT_MODEL") or settings.model
         self.api_key: Optional[str] = (
-            os.environ.get("OPENAI_API_KEY")
+            settings.api_key
+            or settings.openai_api_key
+            or os.environ.get("OPENAI_API_KEY")
             or os.environ.get("ANTHROPIC_API_KEY")
             or os.environ.get("GEMINI_API_KEY")
             or os.environ.get("LITELLM_MASTER_KEY")
         )
-        self.api_base: Optional[str] = os.environ.get("LITELLM_API_BASE")
+        self.api_base: Optional[str] = settings.base_url or os.environ.get("LITELLM_API_BASE")
         self.is_configured: bool = bool(self.api_key or self.api_base)
 
     def configure(
@@ -190,6 +193,10 @@ Respond ONLY with valid JSON conforming to this structure:
   ]
 }
 """
+        system_instructions = system_instructions.replace(
+            '"recommended_model": "gpt-4o"',
+            f'"recommended_model": "{self.model}"',
+        )
         messages = [
             {"role": "system", "content": system_instructions},
             {"role": "user", "content": f"User Request: {prompt}"},

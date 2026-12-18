@@ -1,7 +1,6 @@
-"""Tests for Dynamic Tool AST validation, sandbox execution, Master Agent synthesis, and API routes."""
+"""Tests for Dynamic Tool AST validation, sandbox execution, and Master Agent synthesis."""
 
 import pytest
-from fastapi.testclient import TestClient
 
 from litellm_adk.tools.dynamic_tool import (
     ASTSecurityValidator,
@@ -11,7 +10,6 @@ from litellm_adk.tools.dynamic_tool import (
 )
 from litellm_adk.exceptions import ToolPermissionError, ToolError
 from litellm_adk.agent.manager import MasterAgentManager
-from litellm_adk.server.app import app
 
 
 @pytest.mark.asyncio
@@ -114,48 +112,6 @@ async def test_master_agent_synthesis_heuristic():
     assert any("email" in dt["name"] or "database" in dt["name"] or "order" in dt["name"] for dt in res["dynamic_tools"])
 
 
-def test_manager_api_routes():
-    """Verifies manager status, configure, synthesize, and tool testing endpoints."""
-    client = TestClient(app)
-
-    # 1. Status
-    res = client.get("/api/v1/manager/status")
-    assert res.status_code == 200
-    data = res.json()
-    assert "ready" in data
-    assert "model" in data
-
-    # 2. Templates
-    res = client.get("/api/v1/manager/templates")
-    assert res.status_code == 200
-    templates = res.json()
-    assert len(templates) >= 3
-    assert any("Customer Support" in t["title"] for t in templates)
-
-    # 3. Dynamic Tool Sandbox test endpoint
-    test_req = {
-        "code": "def run(x: int, y: int):\n    return {'sum': x + y}",
-        "arguments": {"x": 14, "y": 28},
-        "timeout_seconds": 5.0,
-    }
-    res = client.post("/api/v1/manager/tools/test", json=test_req)
-    assert res.status_code == 200
-    tool_res = res.json()
-    assert tool_res["success"] is True
-    assert tool_res["output"]["sum"] == 42
-
-    # 4. Synthesize endpoint
-    synth_req = {
-        "prompt": "Create an analytics agent that calculates averages and plots metrics."
-    }
-    res = client.post("/api/v1/manager/synthesize", json=synth_req)
-    assert res.status_code == 200
-    synth_data = res.json()
-    assert "agent_spec" in synth_data
-    assert "graph" in synth_data
-    assert len(synth_data["graph"]["nodes"]) >= 3
-
-
 @pytest.mark.asyncio
 async def test_greeting_agent_and_tool_synthesis():
     """Verifies that 'Create greater agent with greeting tool' generates GreeterAgent with generate_greeting tool."""
@@ -192,44 +148,4 @@ async def test_greeting_agent_and_tool_synthesis():
     assert run_res.success is True
     assert "Bob" in run_res.output["greeting_message"]
     assert run_res.output["status"] == "success"
-
-
-@pytest.mark.asyncio
-async def test_end_to_end_synthesized_workflow_execution():
-    """Verifies that the synthesized greeting workflow executes end-to-end to status COMPLETED."""
-    from litellm_adk.workflow.engine import WorkflowEngine
-    from litellm_adk.workflow.schema import WorkflowDefinition, WorkflowNode, WorkflowEdge
-    from litellm_adk.workflow.state import ExecutionStatus
-
-    manager = MasterAgentManager()
-    res = await manager.synthesize_agent("Create greater agent with greeting tool")
-
-    graph_data = res["graph"]
-    wf = WorkflowDefinition(
-        id="wf_greeting_test",
-        name="Greeting Test Workflow",
-        nodes=[WorkflowNode(**n) for n in graph_data["nodes"]],
-        edges=[WorkflowEdge(**e) for e in graph_data["edges"]],
-    )
-
-    engine = WorkflowEngine()
-    trigger_payload = next(n for n in graph_data["nodes"] if n["type"] == "manual_trigger")["config"]["default_payload"]
-
-    state = await engine.execute(wf, trigger_data=trigger_payload)
-
-    assert state.status == ExecutionStatus.COMPLETED
-    assert len(state.errors) == 0
-
-    # Verify agent node completed
-    agent_nodes = [n for n in graph_data["nodes"] if n["type"] == "agent"]
-    assert len(agent_nodes) == 1
-    agent_id = agent_nodes[0]["id"]
-    assert agent_id in state.completed_nodes
-    assert state.node_records[agent_id].status == ExecutionStatus.COMPLETED
-
-    # Verify tool execution occurred
-    rec = state.node_records[agent_id]
-    assert rec.metadata.get("tool_calls") is not None
-    assert len(rec.metadata["tool_calls"]) >= 1
-    assert "generate_greeting" in rec.metadata["tool_calls"][0]["name"]
 

@@ -37,6 +37,16 @@ class BaseMemory(ABC):
         """Save/Update metadata/state for a given session."""
         pass
 
+    async def replace_messages(self, session_id: str, messages: List[Dict[str, Any]]) -> None:
+        """Atomically replaces all messages for a session.
+
+        Default implementation clears then adds messages, but subclasses should override
+        to provide atomic replacement where supported.
+        """
+        await self.clear(session_id)
+        if messages:
+            await self.add_messages(session_id, messages)
+
     async def close(self):
         """Optional cleanup for database connections."""
         pass
@@ -64,4 +74,8 @@ class MemoryStore(Protocol):
 
     async def search(self, query: str, limit: int = 5) -> List[Dict[str, Any]]:
         """Search memory entries relevant to query."""
+        ...
+
+    async def delete_user_data(self, user_id: str) -> None:
+        """Deletes all data associated with a user for privacy/GDPR compliance."""
         ...

@@ -1,5 +1,6 @@
 """Pure Python in-memory vector store with cosine similarity."""
 
+import heapq
 import math
 from typing import Any, Dict, List, Optional, Union
 
@@ -8,16 +9,16 @@ from ..base import VectorItem, VectorSearchResult, VectorStore
 
 def _cosine_similarity(vec_a: List[float], vec_b: List[float]) -> float:
     """Computes cosine similarity between two float vectors."""
-    if not vec_a or not vec_b or len(vec_a) != len(vec_b):
+    if not vec_a or not vec_b or len(vec_a) != vec_b.__len__():
         return 0.0
 
-    dot_product = sum(a * b for a, b in zip(vec_a, vec_b))
     norm_a = math.sqrt(sum(a * a for a in vec_a))
     norm_b = math.sqrt(sum(b * b for b in vec_b))
 
     if norm_a == 0.0 or norm_b == 0.0:
         return 0.0
 
+    dot_product = sum(a * b for a, b in zip(vec_a, vec_b))
     return dot_product / (norm_a * norm_b)
 
 
@@ -26,6 +27,7 @@ class InMemoryVectorStore:
 
     def __init__(self, embedder: Optional[Any] = None):
         self._items: Dict[str, VectorItem] = {}
+        self._unit_embeddings: Dict[str, List[float]] = {}
         self.embedder = embedder
 
     async def add(self, items: List[VectorItem]) -> List[str]:
@@ -33,6 +35,11 @@ class InMemoryVectorStore:
         ids = []
         for item in items:
             self._items[item.id] = item
+            embedding = item.embedding or []
+            norm = math.sqrt(sum(value * value for value in embedding))
+            self._unit_embeddings[item.id] = (
+                [value / norm for value in embedding] if norm else []
+            )
             ids.append(item.id)
         return ids
 
@@ -44,31 +51,55 @@ class InMemoryVectorStore:
         namespace: Optional[str] = None,
         filter: Optional[Dict[str, Any]] = None,
     ) -> List[VectorSearchResult]:
-        """Performs cosine similarity search across indexed vectors."""
-        results: List[VectorSearchResult] = []
+        """Performs cosine similarity search across indexed vectors.
+
+        Uses ``heapq.nlargest`` to avoid sorting the full candidate list;
+        complexity is O(n log k) instead of O(n log n).
+        """
+        if top_k <= 0:
+            return []
+
+        # Normalize the query once; stored vectors are normalized at insertion.
+        query_norm = math.sqrt(sum(q * q for q in query_embedding))
+        if query_norm == 0.0:
+            return []
+        normalized_query = [q / query_norm for q in query_embedding]
+
+        # Keep only the current top-k results to bound temporary memory by k.
+        best: List[tuple] = []
+        sequence = 0
 
         for item in self._items.values():
             if namespace and item.namespace != namespace:
                 continue
 
             if filter:
-                match = all(item.metadata.get(k) == v for k, v in filter.items())
-                if not match:
+                if not all(item.metadata.get(k) == v for k, v in filter.items()):
                     continue
 
-            if not item.embedding:
+            embedding = item.embedding
+            if not embedding:
+                continue
+            if len(embedding) != len(normalized_query):
                 continue
 
-            score = _cosine_similarity(query_embedding, item.embedding)
+            unit_embedding = self._unit_embeddings.get(item.id, [])
+            if not unit_embedding:
+                continue
+            score = sum(a * b for a, b in zip(normalized_query, unit_embedding))
 
             if similarity_threshold is not None and score < similarity_threshold:
                 continue
 
-            results.append(VectorSearchResult(item=item, score=score))
+            result = VectorSearchResult(item=item, score=score)
+            entry = (score, sequence, result)
+            sequence += 1
+            if len(best) < top_k:
+                heapq.heappush(best, entry)
+            elif entry > best[0]:
+                heapq.heapreplace(best, entry)
 
-        # Sort descending by similarity score
-        results.sort(key=lambda x: x.score, reverse=True)
-        return results[:top_k]
+        return [entry[2] for entry in sorted(best, reverse=True)]
 
     async def delete(self, ids: List[str], namespace: Optional[str] = None) -> None:
         """Deletes items by ID."""
@@ -77,6 +108,7 @@ class InMemoryVectorStore:
                 if namespace and self._items[item_id].namespace != namespace:
                     continue
                 del self._items[item_id]
+                self._unit_embeddings.pop(item_id, None)
 
     async def get(self, id: str) -> Optional[VectorItem]:
         """Retrieves a single vector item by ID."""

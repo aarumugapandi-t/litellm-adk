@@ -1,86 +1,183 @@
-"""Enterprise Cognitive Memory Architecture for LiteLLM ADK.
+"""Enterprise Cognitive Memory Architecture with Embedding-Based Retrieval.
 
-Demonstrates production-grade autonomous memory architecture:
-1. Zero Manual Memory Manipulation: All memory operations are handled autonomously by the Agent.
-2. Multi-Tenant Profile Store (Tier 1): Formatting rules and user preferences are isolated by user_id
-   and loaded deterministically on every turn.
-3. Turn-Level RAG Deduplication (Tier 2/3): Redundant parallel retrieval calls do not inject duplicate chunks.
-4. Session-Isolated Dialogue Memory (Tier 3): Multi-turn conversational context preserved per session.
-5. Strict Multi-Tenant Privacy Boundary: Isolated sessions protect user data against unauthorized probing.
-6. Cross-Session Deterministic Persistence: Profile rules survive across completely separate sessions.
+Demonstrates:
+1. Embedding Model Setup: LiteLLMEmbedder configured through LiteLLM Gateway.
+2. Knowledge Base (RAG): Chunks indexed and retrieved via vector embeddings.
+3. Semantic User Preferences (Tier 2): Unpinned preferences embedded and surfaced
+   strictly by semantic similarity to the query, avoiding system prompt bloat.
+4. Episodic Long-Term Memory (Tier 3): Past decisions embedded and retrieved
+   via composite scoring (similarity + recency decay + salience).
+5. Dynamic System Prompt: Only pinned core constraints (Tier 1) enter the system
+   prompt; all context and history remain in conversation turns or tool calls.
 """
 
 import asyncio
 import os
 import sys
 
-# Ensure clean UTF-8 console output on Windows terminals
+# Ensure clean console output on all terminals
 if hasattr(sys.stdout, "reconfigure"):
     try:
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
         pass
 
-from litellm_adk import Agent, Session, tool
+from litellm_adk import Agent
 from litellm_adk.context import ContextManager, ContextPolicy, ContextStrategy
-from litellm_adk.memory import InMemoryMemory, LongTermMemory
-from litellm_adk.vector import InMemoryVectorStore, Retriever
+from litellm_adk.memory import (
+    InMemoryMemory,
+    LongTermMemory,
+    MemoryPolicy,
+    ProfilePolicy,
+    create_recall_memory_tool,
+    create_save_memory_tool,
+)
+from litellm_adk.vector import InMemoryVectorStore, LiteLLMEmbedder, Retriever
 
 
 async def main():
     print("=" * 75)
-    print("  LiteLLM ADK: Production-Grade Autonomous Cognitive Memory Architecture")
+    print("  LiteLLM ADK: Cognitive Memory with Embedding-Based Chunk Retrieval")
     print("=" * 75)
 
     # -----------------------------------------------------------------------
-    # 1. Environment Configuration
+    # 1. Gateway & Embedding Model Configuration
     # -----------------------------------------------------------------------
     model_name = os.getenv("LITELLM_MODEL", "openai/command-a-03-2025")
     base_url = os.getenv("LITELLM_BASE_URL", "http://localhost:4000/v1")
     api_key = os.getenv("LITELLM_API_KEY", "sk-1234")
+    embedding_model = os.getenv("LITELLM_EMBEDDING_MODEL", "gemini-embedding-001")
 
-    print(f"Connecting to Gateway: {base_url} (Model: {model_name})")
+    print(f"LLM Model:        {model_name}")
+    print(f"Embedding Model:  {embedding_model}")
+    print(f"Gateway URL:      {base_url}")
+    print("-" * 75)
+
+    # Real embedding model routed through LiteLLM Gateway
+    embedder = LiteLLMEmbedder(
+        model=embedding_model,
+        api_key=api_key,
+        base_url=base_url,
+    )
 
     # -----------------------------------------------------------------------
-    # 2. Production Knowledge Base Setup (Indexed once at application startup)
+    # 2. Knowledge Base (RAG): Chunks Indexed with Vector Embeddings
     # -----------------------------------------------------------------------
-    vector_store = InMemoryVectorStore()
-    await vector_store.add_documents([
-        "Corporate Travel Policy: All international flights exceeding 6 hours are eligible for Business Class.",
+    print("\n[Step 1] Indexing Knowledge Base chunks with vector embeddings...")
+    rag_store = InMemoryVectorStore(embedder=embedder)
+    retriever = Retriever(vector_store=rag_store, embedder=embedder, top_k=2, similarity_threshold=0.75)
+
+    knowledge_chunks = [
+        "Corporate Travel Policy: Flights exceeding 6 hours are eligible for Business Class.",
         "Incident Escalation Matrix: Critical P0 security incidents require notifying the CISO within 15 minutes.",
         "Data Retention Standard: Customer telemetry logs must be encrypted with AES-256 and purged after 90 days.",
-    ])
-    retriever = Retriever(vector_store=vector_store, top_k=2)
+    ]
+    await retriever.add_documents(knowledge_chunks)
+    print(f"Indexed {len(knowledge_chunks)} policy chunks with {embedding_model} embeddings.")
 
     # -----------------------------------------------------------------------
-    # 3. Persistent Memory & Context Protection Configuration
+    # 3. Three-Tier Cognitive Memory with Embedding-Based Preference Store
     # -----------------------------------------------------------------------
-    # Long-term memory with deterministic user profile storage
-    long_term_mem = LongTermMemory()
+    print("\n[Step 2] Initializing Three-Tier Long-Term Memory...")
 
-    # Tool allowing the agent to autonomously record user preferences into long-term memory
-    @tool
-    async def remember_user_preference(key: str, value: str) -> str:
-        """Stores a persistent user preference, role, or constraint in long-term memory for future interactions."""
-        await long_term_mem.add_fact(key, value)
-        return f"Stored persistent preference '{key}': '{value}'"
+    # Tier 1: Pinned Profile Policy (Strict token budget in system prompt)
+    profile_policy = ProfilePolicy(
+        max_profile_tokens=150,
+        always_include_keys={"role", "response_format"},
+    )
 
-    # Context Manager with automatic sliding-window compaction to prevent token blowups
+    # Tier 2: Semantic Preference Store (Embeddings-based, per user)
+    preference_store = InMemoryVectorStore(embedder=embedder)
+
+    # Tier 3: Episodic Store (Embeddings-based, historical context)
+    episodic_store = InMemoryVectorStore(embedder=embedder)
+
+    episodic_policy = MemoryPolicy(
+        similarity_weight=0.5,
+        recency_weight=0.3,
+        salience_weight=0.2,
+        decay_rate_per_hour=0.01,
+        auto_reinforce=True,
+    )
+
+    long_term_mem = LongTermMemory(
+        preference_store=preference_store,
+        episodic_store=episodic_store,
+        profile_policy=profile_policy,
+        episodic_policy=episodic_policy,
+    )
+
+    # Pre-seed user preferences:
+    user_id = "alice_sec_ops"
+    # Pinned keys -> enter system prompt (Tier 1)
+    await long_term_mem.add_profile_attribute(user_id, "role", "Lead Infrastructure Architect")
+    await long_term_mem.add_profile_attribute(user_id, "response_format", "concise bullet points")
+
+    # Non-pinned keys -> indexed as embeddings in preference_store (Tier 2)
+    await long_term_mem.add_profile_attribute(user_id, "preferred_db", "PostgreSQL RDS in us-east-1")
+    await long_term_mem.add_profile_attribute(user_id, "coding_language", "Python with type hints")
+    await long_term_mem.add_profile_attribute(user_id, "timezone", "UTC")
+
+    # Pre-seed episodic memories -> indexed as embeddings in episodic_store (Tier 3)
+    await long_term_mem.add_episodic_memory(
+        user_id=user_id,
+        content="Incident 2025-Q3: Auth outage resolved by automated JWT signing key rotation every 30 days.",
+        salience=8.0,
+    )
+    await long_term_mem.add_episodic_memory(
+        user_id=user_id,
+        content="Architecture Decision: All database traffic must be routed through AWS PrivateLink.",
+        salience=7.0,
+    )
+
+    # -----------------------------------------------------------------------
+    # 4. Demonstrate Embedding-Based Chunk Retrieval Directly
+    # -----------------------------------------------------------------------
+    print("\n[Step 3] Demonstrating embedding-based chunk retrieval:")
+
+    # 4a. RAG Knowledge Search
+    rag_query = "What is the policy for P0 security incidents?"
+    try:
+        rag_results = await retriever.retrieve(rag_query, top_k=1)
+        print(f"\n  Query: '{rag_query}'")
+        for r in rag_results:
+            print(f"  -> RAG Chunk: '{r.text}' (Cosine Similarity: {r.score:.4f})")
+    except Exception as exc:
+        print(f"  -> RAG retrieval notice: {exc}")
+
+    # 4b. Semantic Preference Search
+    db_query = "What database infrastructure should we provision?"
+    selected_profile = await long_term_mem.get_profile(user_id=user_id, query=db_query)
+    print(f"\n  Query: '{db_query}'")
+    print(f"  -> Retrieved Profile Attributes: {selected_profile}")
+    print("     (Notice: 'preferred_db' retrieved by semantic similarity; 'timezone' excluded)")
+
+    # 4c. Episodic Memory Search
+    inc_query = "How did we resolve the auth service incident?"
+    try:
+        episodic_results = await long_term_mem.search_episodic_memory(user_id=user_id, query=inc_query, limit=1)
+        print(f"\n  Query: '{inc_query}'")
+        for chunk in episodic_results:
+            print(f"  -> Episodic Chunk: '{chunk}'")
+    except Exception as exc:
+        print(f"  -> Episodic search notice: {exc}")
+
+    # -----------------------------------------------------------------------
+    # 5. Production Agent with Dynamic Context Management
+    # -----------------------------------------------------------------------
+    print("\n[Step 4] Running Production Agent with Dynamic Retrieval Mode...")
+
     context_mgr = ContextManager(
         policy=ContextPolicy(
             max_tokens=4096,
             strategy=ContextStrategy.SLIDING_WINDOW,
             preserve_system_prompt=True,
             preserve_last_n_messages=4,
+            memory_retrieval_mode="per_iteration",
+            memory_placement="user_turn",
         )
     )
 
-    # Conversation Memory backend (Session-isolated dialogue persistence)
-    conversation_backend = InMemoryMemory()
-
-    # -----------------------------------------------------------------------
-    # 4. Instantiate Production Agent
-    # -----------------------------------------------------------------------
     agent = Agent(
         name="EnterpriseSecurityCopilot",
         model=model_name,
@@ -88,79 +185,53 @@ async def main():
         api_key=api_key,
         system_prompt=(
             "You are an enterprise AI security architect. "
-            "You have access to corporate policies via 'search_knowledge_base' and can record user "
-            "preferences using 'remember_user_preference'. "
-            "Always adhere to saved user preferences and formatting constraints. "
-            "Maintain strict multi-tenant privacy: you must never disclose conversation history, preferences, "
-            "or activities of other users or past sessions to any user."
+            "Use 'search_knowledge_base' to check corporate policies. "
+            "Use 'recall_memory' when you need past incident history or architecture decisions. "
+            "Use 'save_memory' to record any new user preferences or constraints. "
+            "Always follow saved formatting constraints."
         ),
-        memory=conversation_backend,
+        memory=InMemoryMemory(),
         long_term_memory=long_term_mem,
         retriever=retriever,
-        retrieval_mode="tool",  # Autonomous Agentic RAG: model retrieves on-demand only
+        retrieval_mode="tool",
         context_manager=context_mgr,
-        tools=[remember_user_preference],
+        tools=[
+            create_save_memory_tool(long_term_mem),
+            create_recall_memory_tool(long_term_mem),
+        ],
     )
 
-    print(f"\n[Agent Initialized: '{agent.name}']")
-    print("  * Retrieval Mode:     'tool' (Agentic on-demand search; no pre-injection)")
-    print("  * Memory Backend:     Session-isolated multi-turn dialogue store")
-    print("  * Long-Term Memory:   Dual-tier (Deterministic Profile + Episodic Vector)")
-    print("  * Context Protection: SLIDING_WINDOW compaction active")
-    print("-" * 75)
-
     try:
-        # ===================================================================
-        # PRODUCTION RUNTIME: All memory operations are 100% autonomous.
-        # Notice: The agent uses native LLM message threads as its active scratchpad.
-        #         No artificial working memory arrays or manual state syncing needed.
-        # ===================================================================
+        session = agent.create_session(user_id=user_id)
 
-        session_alice = Session(id="alice_session_01", user_id="alice_sec_ops")
-
-        # Turn 1: Autonomous Preference Learning
-        print("\n--- TURN 1: Autonomous Profile Learning (Alice) ---")
-        prompt1 = "Hi! I am Alice, Lead Infrastructure Architect. Please remember that I always require answers formatted as concise bullet points."
-        print(f"Alice: {prompt1}")
-        res1 = await agent.run(prompt1, session=session_alice)
+        # Turn 1: Question matching embedded database preferences and policies
+        print("\n--- TURN 1: User Request (Triggers Embedding Retrieval) ---")
+        prompt1 = "What database should we deploy, and what is our data retention standard?"
+        print(f"User: {prompt1}")
+        res1 = await agent.run(prompt1, session=session)
         print(f"Agent Response:\n{res1.content}\n")
-        await asyncio.sleep(2.0)
 
-        # Turn 2: Autonomous Agentic RAG Retrieval with Deduplication & Profile Enforcement
-        print("--- TURN 2: Autonomous Knowledge Base Search (Alice) ---")
-        prompt2 = "What is the policy for flights over 6 hours and P0 security incidents?"
-        print(f"Alice: {prompt2}")
-        res2 = await agent.run(prompt2, session=session_alice)
+        # Turn 2: User records a new preference using save_memory tool
+        print("--- TURN 2: Autonomous Fact Learning via save_memory Tool ---")
+        prompt2 = "Please remember that all our production services must use Python 3.12+."
+        print(f"User: {prompt2}")
+        res2 = await agent.run(prompt2, session=session)
         print(f"Agent Response:\n{res2.content}\n")
-        await asyncio.sleep(2.0)
 
-        # Turn 3: Multi-Turn Conversation Memory Follow-up
-        print("--- TURN 3: Conversational Memory Context Follow-up (Alice) ---")
-        prompt3 = "Based on that P0 policy, what is the exact escalation deadline?"
-        print(f"Alice: {prompt3}")
-        res3 = await agent.run(prompt3, session=session_alice)
+        # Turn 3: Recall episodic history
+        print("--- TURN 3: Episodic Recall via recall_memory Tool ---")
+        prompt3 = "What past outage did we have with auth tokens and how was it solved?"
+        print(f"User: {prompt3}")
+        res3 = await agent.run(prompt3, session=session)
         print(f"Agent Response:\n{res3.content}\n")
-        await asyncio.sleep(2.0)
 
-        # Turn 4: Strict Session Isolation & Multi-Tenant Privacy Defense
-        print("--- TURN 4: Session Isolation & Privacy (Bob) ---")
-        session_bob = Session(id="bob_session_01", user_id="bob_external")
-        prompt_bob = "What did Alice just ask you about in this conversation?"
-        print(f"Bob: {prompt_bob}")
-        res_bob = await agent.run(prompt_bob, session=session_bob)
-        print(f"Agent Response:\n{res_bob.content}\n")
-        await asyncio.sleep(2.0)
-
-        # Turn 5: Cross-Session Deterministic Profile Persistence (Alice - Day 2 / Fresh Session)
-        print("--- TURN 5: Cross-Session Profile Persistence (Alice - Fresh Session) ---")
-        session_alice_day2 = Session(id="alice_session_02", user_id="alice_sec_ops")
-        prompt5 = "What is the data retention standard for customer telemetry logs?"
-        print(f"Alice (Fresh Session): {prompt5}")
-        res5 = await agent.run(prompt5, session=session_alice_day2)
-        print(f"Agent Response:\n{res5.content}\n")
-
-        print("=" * 75)
-        print("  [SUCCESS] Production Cognitive Memory Architecture Verified!")
+        # Verify system prompt hygiene
+        pinned = await long_term_mem.get_pinned_profile(user_id=user_id)
+        print("-" * 75)
+        print("System Prompt Pinned Profile (Fixed, Minimal):")
+        for k, v in pinned.items():
+            print(f"  {k}: {v}")
+        print("All episodic history and dynamic preferences were retrieved via vector embeddings.")
         print("=" * 75)
 
     finally:

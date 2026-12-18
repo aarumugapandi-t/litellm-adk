@@ -76,10 +76,13 @@ class AgentLoop:
         tools: Optional[List[Dict[str, Any]]] = None,
         agent_name: str = "Agent",
         stream: bool = False,
+        memory_retriever: Optional[Any] = None,
+        memory_retrieval_mode: str = "static",
         **kwargs: Any,
     ) -> AgentResult:
         """Executes the loop synchronously until completion or terminal condition."""
-        run_id = str(uuid.uuid4())
+        run_id = str(kwargs.pop("run_id", None) or uuid.uuid4())
+        active_tool_executor = kwargs.pop("tool_executor", None) or self.tool_executor
         state = AgentState(run_id=run_id, session_id=session_id)
         state.transition(AgentLifecycleState.RUNNING)
 
@@ -155,11 +158,53 @@ class AgentLoop:
                     )
 
                 # 1. OBSERVE & ASSEMBLE CONTEXT
+                # In per_iteration mode, re-fetch episodic memories from the live
+                # last user-turn text so the injected context stays fresh across
+                # multi-step tool calls rather than reflecting a stale pre-loop snapshot.
+                active_long_term_memories = long_term_memories
+                if (
+                    memory_retrieval_mode == "per_iteration"
+                    and memory_retriever is not None
+                ):
+                    # Extract the most recent user message text from the live message list
+                    current_query: Optional[str] = None
+                    for msg in reversed(local_messages):
+                        if msg.get("role") == "user":
+                            raw_content = msg.get("content", "")
+                            if isinstance(raw_content, str):
+                                current_query = raw_content
+                            elif isinstance(raw_content, list):
+                                # Multimodal — extract first text part
+                                for part in raw_content:
+                                    if isinstance(part, dict) and part.get("type") == "text":
+                                        current_query = part.get("text", "")
+                                        break
+                            break
+
+                    if current_query:
+                        try:
+                            episodic_refresh = await memory_retriever(current_query)
+                            if episodic_refresh:
+                                # Prepend pinned static profile entries (long_term_memories may
+                                # already contain them) and append fresh episodic results.
+                                # De-duplicate by using a set of seen strings.
+                                seen: set = set(long_term_memories or [])
+                                merged = list(long_term_memories or [])
+                                for entry in episodic_refresh:
+                                    if entry not in seen:
+                                        merged.append(entry)
+                                        seen.add(entry)
+                                active_long_term_memories = merged
+                        except Exception:
+                            # Non-fatal: fall back to the static snapshot on retrieval failure
+                            pass
+
+
                 assembled_messages = self.context_manager.assemble_messages(
                     system_prompt=system_prompt,
                     conversation_history=local_messages,
                     developer_prompt=developer_prompt,
-                    long_term_memories=long_term_memories,
+                    long_term_memories=active_long_term_memories,
                     retrieved_documents=retrieved_documents,
                     response_model=response_model,
                     model=self.model.model_name,
@@ -266,7 +311,7 @@ class AgentLoop:
                             fn = tc.get("function", {})
                             tc_name = fn.get("name", "")
                             tc_raw_args = fn.get("arguments", {})
-                            parsed_args = self.tool_executor.parse_arguments(tc_raw_args)
+                            parsed_args = active_tool_executor.parse_arguments(tc_raw_args)
 
                             req = None
                             if self.human_in_the_loop and hasattr(self.human_in_the_loop, "get_request"):
@@ -274,7 +319,7 @@ class AgentLoop:
 
                             needs_approval = False
                             if req is None:
-                                tool_obj = self.tool_executor.registry.get_tool(tc_name)
+                                tool_obj = active_tool_executor.registry.get_tool(tc_name)
                                 if tool_obj and tool_obj.check_approval_required(parsed_args):
                                     needs_approval = True
                                 elif self.agent and hasattr(self.agent, "_should_require_approval"):
@@ -347,7 +392,7 @@ class AgentLoop:
                         fn = tc.get("function", {})
                         tc_name = fn.get("name", "")
                         tc_raw_args = fn.get("arguments", {})
-                        parsed_args = self.tool_executor.parse_arguments(tc_raw_args)
+                        parsed_args = active_tool_executor.parse_arguments(tc_raw_args)
 
                         # Check if this request was previously reviewed
                         req = None
@@ -397,7 +442,7 @@ class AgentLoop:
 
                         t_start = time.time()
                         try:
-                            tool_msg = await self.tool_executor.execute_tool_call(
+                            tool_msg = await active_tool_executor.execute_tool_call(
                                 tool_name=tc_name,
                                 tool_call_id=tc_id,
                                 arguments=parsed_args,
@@ -534,6 +579,8 @@ class AgentLoop:
         response_model: Optional[Type[BaseModel]] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
         agent_name: str = "Agent",
+        memory_retriever: Optional[Any] = None,
+        memory_retrieval_mode: str = "static",
         **kwargs: Any,
     ) -> AsyncIterator[Event]:
         """Runs the agent and yields live events as they occur."""
@@ -554,6 +601,9 @@ class AgentLoop:
                 tools=tools,
                 agent_name=agent_name,
                 stream=True,
+                memory_retriever=memory_retriever,
+                memory_retrieval_mode=memory_retrieval_mode,
+                tool_executor=kwargs.pop("tool_executor", None),
             )
         )
 

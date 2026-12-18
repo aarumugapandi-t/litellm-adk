@@ -1,12 +1,18 @@
 """Model Context Protocol (MCP) Integration Example.
-
-Demonstrates connecting a LiteLLM ADK Agent to an external Model Context Protocol (MCP)
-server communicating over standard I/O (stdio) transport, dynamically discovering its tools
-(e.g., web search, content extraction, and browser automation), and invoking them in an agent loop.
+Demonstrates connecting a LiteLLM ADK Agent to an authenticated remote Streamable HTTP
+MCP server (INDmoney at https://mcp.indmoney.com/mcp) using OAuth 2.1 PKCE, dynamically
+discovering its tools, and invoking them inside an agent reasoning loop.
 
 Supported transports:
-- Stdio Transport (e.g., `node dist/index.js`, `npm run start`, or CLI executables)
-- HTTP/SSE Transport (e.g., remote microservices and endpoints)
+- Streamable HTTP Transport (`transport="http"`, e.g., remote `/mcp` endpoints with OAuth 2.1 / Bearer auth)
+- SSE Transport (`transport="sse"`, e.g., legacy remote `/sse` endpoints)
+- Stdio Transport (`transport="stdio"`, e.g., `node dist/index.js` or `npx` servers)
+
+Prerequisites:
+    Set your LLM configuration (or adjust defaults below):
+      $env:LITELLM_MODEL="command-a-03-2025"
+      $env:LITELLM_BASE_URL="http://localhost:4000/v1"
+      $env:LITELLM_API_KEY="sk-1234"
 
 Run:
     python examples/mcp_agent.py
@@ -14,66 +20,63 @@ Run:
 
 import asyncio
 import os
-from typing import Optional
 
-from litellm_adk import Agent, StdioMCPClient, discover_stdio_mcp_tools
+from litellm_adk import Agent
 
 
-async def run_mcp_search_agent(
-    server_cwd: Optional[str] = None,
-    server_script: Optional[str] = None,
-    user_query: str = "https://pypi.org/project/litellm-adk/ Who are the maintainers of this project.",
+async def run_indmoney_mcp_agent(
+    user_query: str = "Summarize my current INDmoney portfolio holdings and overall asset allocation.",
 ) -> None:
-    """Connects to a stdio MCP server, discovers its tools, and runs an Agent with those tools.
-
-    Args:
-        server_cwd: Directory containing the MCP server (e.g., D:/KiBO/mcp/web-search-mcp).
-        server_script: Path to the server entrypoint (e.g., dist/index.js).
-        user_query: The user prompt to execute with the agent.
-    """
-
-        # 4. Instantiate the Agent equipped with MCP tools
-        # Using LiteLLM configured model or local proxy
+    """Connects to the INDmoney Streamable HTTP MCP server via OAuth 2.1 and runs an Agent."""
     agent = Agent(
-        name="web_search_agent",
-        model="command-a-03-2025",  # or "claude-3-5-sonnet", "ollama/llama3", etc.
-        base_url="http://localhost:9000/v1",  # Replace with your actual base URL
-        api_key="sk-1234",  # Replace with your actual
+        name="indmoney_portfolio_agent",
+        model=os.getenv("LITELLM_MODEL", "command-a-03-2025"),
+        base_url=os.getenv("LITELLM_BASE_URL", "http://localhost:4000/v1"),
+        api_key=os.getenv("LITELLM_API_KEY", "sk-1234"),
         system_prompt=(
-            "You are an expert research agent with access to web search and content extraction "
-            "tools exposed via the Model Context Protocol (MCP). When the user asks a question "
-            "requiring fresh or external information, select and call the appropriate search tool "
-            "to ground your answer with accurate and up-to-date facts."
+            "You are a financial portfolio assistant with read-only access to the user's "
+            "INDmoney account via the Model Context Protocol (MCP). Use the discovered MCP "
+            "tools to ground every answer in live portfolio data."
         ),
         mcp_servers=[
-            # 1. Local Stdio MCP Server (web-search-mcp)
+            # 1. Authenticated Remote Streamable HTTP MCP Server (INDmoney with OAuth 2.1 PKCE)
+            # On first run, your browser opens to complete INDmoney login; tokens are cached
+            # under ~/.litellm_adk/mcp_oauth/ for subsequent runs.
             {
-                "transport": "stdio",
-                "command": "node",
-                "args": [r"dist\index.js"],
-                "cwd": r"D:\KiBO\mcp\web-search-mcp",
+                "name": "indmoney",
+                "transport": "http",
+                "url": "https://mcp.indmoney.com/mcp",
+                "auth_type": "oauth2",
+                "oauth_token_storage": "file",
+                "oauth_open_browser": True,
             },
-            # 2. Remote SSE MCP Server (if applicable)
+            # 2. Local Stdio MCP Server (reference)
+            # {
+            #     "transport": "stdio",
+            #     "command": "node",
+            #     "args": [r"dist\index.js"],
+            #     "cwd": r"D:\KiBO\mcp\web-search-mcp",
+            # },
+            # 3. Remote SSE MCP Server with Bearer Token (reference)
             # {
             #     "transport": "sse",
             #     "url": "https://mcp.company.internal/sse",
-            #     "headers": {"Authorization": "Bearer your_token"},
+            #     "token": "your_bearer_token",
             # },
         ],
     )
 
     print(f"\nUser Query: {user_query}\n")
-    print("Running agent reasoning loop with MCP tool grounding...")
+    print("Connecting to INDmoney MCP server and running agent reasoning loop...")
 
-    # 2. Execute the Agent within an async context manager for automatic lifecycle cleanup
     try:
         async with agent:
+            print(f"Discovered {len(agent.tools)} MCP tool(s).")
             result = await agent.ainvoke(user_query)
 
             print("\nAgent Response:")
             print(result.text)
 
-            # 3. Inspect executed MCP tool calls
             if result.tool_calls:
                 print("\nExecuted MCP Tool Calls:")
                 for call in result.tool_calls:
@@ -86,11 +89,14 @@ async def run_mcp_search_agent(
 
     except Exception as exc:
         print(f"\nAgent execution encountered an error: {exc}")
-        print("\nNote: Make sure your LLM API key (e.g., OPENAI_API_KEY or LITELLM_API_KEY) is configured.")
-    finally:
-        await agent.aclose()
-
+        print(
+            "\nNote: Ensure your LLM endpoint (LITELLM_BASE_URL / LITELLM_API_KEY) is reachable "
+            "and complete the INDmoney OAuth login in the opened browser window."
+        )
+    agent.aclose()
 
 
 if __name__ == "__main__":
-    asyncio.run(run_mcp_search_agent())
+    asyncio.run(run_indmoney_mcp_agent())
+
+

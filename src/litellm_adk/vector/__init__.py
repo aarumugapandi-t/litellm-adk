@@ -4,6 +4,9 @@ from .base import VectorItem, VectorSearchResult, VectorStore
 from .embeddings import Embedder, LiteLLMEmbedder, SimpleEmbedder
 from .retriever import RetrievalConfig, Retriever
 from .stores.in_memory import InMemoryVectorStore
+from .stores.postgres import PostgresVectorStore, PostgresVectorStoreConfig
+from .stores.chroma import ChromaVectorStore
+from .stores.mongo import MongoVectorStore
 from .strategy import (
     MultiQueryConfig,
     QueryTransformationConfig,
@@ -30,6 +33,10 @@ __all__ = [
     "Retriever",
     "RetrievalConfig",
     "InMemoryVectorStore",
+    "PostgresVectorStore",
+    "PostgresVectorStoreConfig",
+    "ChromaVectorStore",
+    "MongoVectorStore",
     "RetrieverTool",
     "RetrievalMode",
     "RetrievalStrategy",

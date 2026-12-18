@@ -58,3 +58,17 @@ class ContextPolicy(BaseModel):
     summarize_model: Optional[str] = Field(default=None, description="Model to use for summarization compaction.")
     context_placement: str = Field(default="user_turn", description="Where to inject ephemeral RAG context: 'user_turn' or 'system_prompt'.")
     memory_placement: str = Field(default="system_prompt", description="Where to inject long-term cognitive memory: 'system_prompt' or 'user_turn'.")
+    memory_retrieval_mode: str = Field(
+        default="static",
+        description=(
+            "Controls when and how long-term episodic memory is surfaced to the model. "
+            "'static': legacy behavior — full retrieve_user_context() injected once per turn "
+            "into the system prompt or user turn (backward compatible). "
+            "'dynamic': only pinned profile attributes appear in the system prompt; the model "
+            "must call the recall_memory tool explicitly whenever it needs episodic context. "
+            "'per_iteration': pinned profile attributes in the system prompt; episodic memories "
+            "are re-fetched from the current user turn text on every loop iteration and injected "
+            "as an ephemeral user-turn context block, staying fresh across multi-step tool calls."
+        ),
+    )
+

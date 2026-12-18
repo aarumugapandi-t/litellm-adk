@@ -23,7 +23,7 @@ async def main():
     )
 
     try:
-        print("--- 🧠 Stateless Agent Service with Memory ---")
+        print("--- Stateless Agent Service with Memory ---")
 
         # 4. User A (Alice) starts a chat
         alice_session = Session(user_id="alice_99", metadata={"loyalty": "gold"})

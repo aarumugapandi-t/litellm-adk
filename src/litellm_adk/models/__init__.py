@@ -8,7 +8,14 @@ from pydantic import BaseModel, Field
 # Core model abstractions
 from .base import Model, ModelResponse, ModelStreamChunk, ModelUsage
 from .config import ModelConfig
-from .litellm import LiteLLMModel
+from .litellm import (
+    LiteLLMModel,
+    get_model_info,
+    get_models_by_provider,
+    list_models,
+    list_providers,
+)
+
 
 
 # Backward compatibility with litellm_adk.models
@@ -69,6 +76,10 @@ __all__ = [
     "ModelUsage",
     "ModelConfig",
     "LiteLLMModel",
+    "list_providers",
+    "list_models",
+    "get_models_by_provider",
+    "get_model_info",
     "ApprovalStatus",
     "ApprovalRequest",
     "ApprovalAuditEntry",

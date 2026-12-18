@@ -1,16 +1,23 @@
 """Unit tests for Model Context Protocol (MCP) Transports and Declarative Agent Mounting."""
 
+from contextlib import asynccontextmanager
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 from litellm_adk import (
     Agent,
     AgentConfig,
     BaseMCPClient,
+    FileTokenStorage,
+    InMemoryTokenStorage,
+    LoopbackOAuthServer,
+    MCPOAuthConfig,
     MCPServerConfig,
     MCPTool,
     SSEMCPClient,
     StdioMCPClient,
+    StreamableHTTPMCPClient,
     create_mcp_client,
+    create_mcp_oauth_provider,
 )
 
 
@@ -310,5 +317,244 @@ def test_mcp_authentication_modes():
     assert c4.env.get("API_KEY") == "brave_search_key_999"
     assert c4.env.get("MCP_API_KEY") == "brave_search_key_999"
     assert "PATH" in c4.env  # Verified system environment is safely merged
+
+
+def test_streamable_http_and_oauth2_factory():
+    """Verifies Streamable HTTP transport routing, auto-detection, and OAuth2 provider wiring."""
+    from mcp.client.auth import OAuthClientProvider
+
+    # 1. URL ending in /mcp auto-detects StreamableHTTPMCPClient
+    c_url = create_mcp_client("https://mcp.indmoney.com/mcp")
+    assert isinstance(c_url, StreamableHTTPMCPClient)
+    assert c_url.url == "https://mcp.indmoney.com/mcp"
+
+    # 2. Explicit transport="http" with Bearer token
+    c_http = create_mcp_client({
+        "transport": "http",
+        "url": "https://api.example.com/custom-endpoint",
+        "token": "http_secret_token",
+    })
+    assert isinstance(c_http, StreamableHTTPMCPClient)
+    assert c_http.headers.get("Authorization") == "Bearer http_secret_token"
+
+    # 3. transport="streamable_http" alias with API Key
+    c_alias = create_mcp_client({
+        "transport": "streamable_http",
+        "url": "https://api.example.com/v1/mcp",
+        "auth_type": "api_key",
+        "api_key": "k_abc",
+    })
+    assert isinstance(c_alias, StreamableHTTPMCPClient)
+    assert c_alias.headers.get("X-API-Key") == "k_abc"
+
+    # 4. OAuth 2.1 wiring via MCPServerConfig
+    cfg = MCPServerConfig(
+        name="indmoney",
+        transport="http",
+        url="https://mcp.indmoney.com/mcp",
+        auth_type="oauth2",
+        oauth_token_storage="memory",
+        oauth_scopes="read:portfolio",
+        oauth_open_browser=False,
+    )
+    c_oauth = create_mcp_client(cfg)
+    assert isinstance(c_oauth, StreamableHTTPMCPClient)
+    assert isinstance(c_oauth.auth, OAuthClientProvider)
+
+
+@pytest.mark.asyncio
+async def test_streamable_http_client_lifecycle_and_error_cleanup():
+    """Tests StreamableHTTPMCPClient connect, session_id, tool calls, close, and failure cleanup."""
+    mock_http_client = AsyncMock()
+    mock_http_client.__aenter__ = AsyncMock(return_value=mock_http_client)
+    mock_http_client.__aexit__ = AsyncMock(return_value=None)
+
+    @asynccontextmanager
+    async def fake_streamable_http_client(url, http_client=None, terminate_on_close=True):
+        yield MagicMock(), MagicMock(), lambda: "sess-ind-123"
+
+    mock_session = AsyncMock()
+    mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+    mock_session.__aexit__ = AsyncMock(return_value=None)
+    mock_session.initialize = AsyncMock()
+
+    tool_mock = MagicMock()
+    tool_mock.name = "get_holdings"
+    tool_mock.description = "Fetch portfolio holdings"
+    tool_mock.inputSchema = {"type": "object", "properties": {}}
+    mock_session.list_tools.return_value = MagicMock(tools=[tool_mock])
+
+    content_mock = MagicMock()
+    content_mock.text = '{"holdings": ["INFY"]}'
+    mock_session.call_tool.return_value = MagicMock(isError=False, content=[content_mock])
+
+    with (
+        patch("mcp.shared._httpx_utils.create_mcp_http_client", return_value=mock_http_client),
+        patch("mcp.client.streamable_http.streamable_http_client", side_effect=fake_streamable_http_client),
+        patch("mcp.ClientSession", return_value=mock_session),
+    ):
+        client = StreamableHTTPMCPClient(url="https://mcp.indmoney.com/mcp")
+        await client.connect()
+        assert client.is_connected is True
+        assert client.session_id == "sess-ind-123"
+
+        tools = await client.get_tools()
+        assert [t.name for t in tools] == ["get_holdings"]
+        res = await tools[0].func()
+        assert "INFY" in res
+
+        await client.close()
+        assert client.is_connected is False
+        assert client.session_id is None
+
+    # Failure during initialize cleans up state cleanly
+    failing_session = AsyncMock()
+    failing_session.__aenter__ = AsyncMock(return_value=failing_session)
+    failing_session.__aexit__ = AsyncMock(return_value=None)
+    failing_session.initialize = AsyncMock(side_effect=RuntimeError("401 Unauthorized"))
+
+    with (
+        patch("mcp.shared._httpx_utils.create_mcp_http_client", return_value=mock_http_client),
+        patch("mcp.client.streamable_http.streamable_http_client", side_effect=fake_streamable_http_client),
+        patch("mcp.ClientSession", return_value=failing_session),
+    ):
+        bad_client = StreamableHTTPMCPClient(url="https://mcp.indmoney.com/mcp")
+        with pytest.raises(RuntimeError, match="401 Unauthorized"):
+            await bad_client.connect()
+        assert bad_client.is_connected is False
+        assert bad_client.session_id is None
+
+
+@pytest.mark.asyncio
+async def test_file_token_storage_and_secret_redaction(tmp_path):
+    """Verifies atomic FileTokenStorage persistence, server isolation, and secret masking."""
+    from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+    from pydantic import AnyUrl
+
+    storage_a = FileTokenStorage(server_url="https://mcp.indmoney.com/mcp", storage_dir=tmp_path)
+    storage_b = FileTokenStorage(server_url="https://mcp.other.example/mcp", storage_dir=tmp_path)
+    assert storage_a.file_path != storage_b.file_path
+
+    tokens = OAuthToken(access_token="secret_access_123", token_type="Bearer", refresh_token="secret_refresh_456")
+    client_info = OAuthClientInformationFull(
+        client_id="cid_1",
+        redirect_uris=[AnyUrl("http://127.0.0.1:45678/oauth/callback")],
+    )
+
+    await storage_a.set_tokens(tokens)
+    await storage_a.set_client_info(client_info)
+
+    reloaded = FileTokenStorage(server_url="https://mcp.indmoney.com/mcp/", storage_dir=tmp_path)
+    assert reloaded.file_path == storage_a.file_path
+    loaded_tokens = await reloaded.get_tokens()
+    loaded_info = await reloaded.get_client_info()
+    assert loaded_tokens is not None and loaded_tokens.access_token == "secret_access_123"
+    assert loaded_info is not None and loaded_info.client_id == "cid_1"
+    assert reloaded.get_saved_redirect_port_sync() == 45678
+    assert await storage_b.get_tokens() is None
+
+    await reloaded.clear()
+    assert await reloaded.get_tokens() is None
+
+    cfg = MCPOAuthConfig(client_id="cid_1", client_secret="super_secret_xyz")
+    assert "super_secret_xyz" not in repr(cfg)
+
+
+@pytest.mark.asyncio
+async def test_loopback_oauth_server_callback_and_rejection():
+    """Tests LoopbackOAuthServer capturing authorization code+state and rejecting OAuth errors."""
+    import asyncio
+    import httpx
+
+    server = LoopbackOAuthServer(port=0, callback_path="/oauth/callback", timeout=5.0)
+    await server.start()
+    waiter = asyncio.create_task(server.wait_for_callback())
+
+    async with httpx.AsyncClient(trust_env=False) as http:
+        resp = await http.get(f"{server.redirect_uri}?code=auth_code_99&state=csrf_state_1")
+    assert resp.status_code == 200
+    assert "Authentication Successful" in resp.text
+
+    code, state = await waiter
+    assert code == "auth_code_99"
+    assert state == "csrf_state_1"
+
+    # Error rejection path
+    err_server = LoopbackOAuthServer(port=0, callback_path="/oauth/callback", timeout=5.0)
+    await err_server.start()
+    err_waiter = asyncio.create_task(err_server.wait_for_callback())
+
+    async with httpx.AsyncClient(trust_env=False) as http:
+        err_resp = await http.get(f"{err_server.redirect_uri}?error=access_denied&error_description=Cancelled")
+    assert err_resp.status_code == 400
+    with pytest.raises(RuntimeError, match="access_denied"):
+        await err_waiter
+
+
+@pytest.mark.asyncio
+async def test_agent_http_mcp_mounting_and_secret_safe_errors():
+    """Ensures Agent mounts HTTP MCP servers, accepts BaseMCPClient instances, and redacts secrets in errors."""
+    http_tool = MCPTool(name="indmoney_networth", description="Get net worth", parameters={}, call_handler=AsyncMock())
+
+    mock_client = AsyncMock(spec=BaseMCPClient)
+    mock_client.is_connected = False
+    mock_client.url = "https://mcp.indmoney.com/mcp"
+    mock_client.connect = AsyncMock()
+    mock_client.get_tools = AsyncMock(return_value=[http_tool])
+    mock_client.close = AsyncMock()
+
+    # 1. Dict with transport="http" and both "name"+"parameters" must NOT fall back to static tool
+    with patch("litellm_adk.agent.agent.create_mcp_client", return_value=mock_client) as factory_mock:
+        agent = Agent(
+            model="gpt-4o",
+            mcp_servers=[
+                {
+                    "name": "indmoney",
+                    "transport": "http",
+                    "url": "https://mcp.indmoney.com/mcp",
+                    "parameters": {"not_static": True},
+                    "auth_type": "oauth2",
+                }
+            ],
+        )
+        await agent.initialize_mcp_servers()
+        factory_mock.assert_called_once()
+        assert any(t["function"]["name"] == "indmoney_networth" for t in agent.tools)
+        await agent.aclose()
+
+    # 2. Pre-built BaseMCPClient instance accepted directly
+    direct_client = AsyncMock(spec=BaseMCPClient)
+    direct_client.is_connected = True
+    direct_client.url = "https://mcp.indmoney.com/mcp"
+    direct_client.get_tools = AsyncMock(return_value=[http_tool])
+    direct_client.close = AsyncMock()
+
+    agent_direct = Agent(model="gpt-4o", mcp_servers=[direct_client])
+    await agent_direct.initialize_mcp_servers()
+    direct_client.connect.assert_not_awaited()
+    assert any(t["function"]["name"] == "indmoney_networth" for t in agent_direct.tools)
+    await agent_direct.aclose()
+
+    # 3. Secrets are never leaked in initialize_mcp_servers error messages
+    failing_client = AsyncMock(spec=BaseMCPClient)
+    failing_client.is_connected = False
+    failing_client.connect = AsyncMock(side_effect=RuntimeError("connection refused"))
+    with patch("litellm_adk.agent.agent.create_mcp_client", return_value=failing_client):
+        agent_err = Agent(
+            model="gpt-4o",
+            mcp_servers=[
+                {
+                    "name": "indmoney",
+                    "transport": "http",
+                    "url": "https://mcp.indmoney.com/mcp",
+                    "token": "top_secret_bearer_token_999",
+                }
+            ],
+        )
+        with pytest.raises(RuntimeError) as exc_info:
+            await agent_err.initialize_mcp_servers()
+        assert "top_secret_bearer_token_999" not in str(exc_info.value)
+        assert "indmoney (https://mcp.indmoney.com/mcp)" in str(exc_info.value)
+
 
 

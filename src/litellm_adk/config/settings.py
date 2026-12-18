@@ -15,6 +15,14 @@ class Settings(BaseSettings):
 
     # Core LLM Settings
     model: str = Field(default="gpt-4o", description="The model to use.")
+    context_token_model: Optional[str] = Field(
+        default=None,
+        description=(
+            "Model name used for token counting and context budget calculations. "
+            "Defaults to the value of `model` when not set, ensuring token counts "
+            "are always computed against the same model that will process the request."
+        ),
+    )
     api_key: Optional[str] = Field(default=None, description="Global API key.")
     base_url: Optional[str] = Field(default=None, description="Global base URL.")
     

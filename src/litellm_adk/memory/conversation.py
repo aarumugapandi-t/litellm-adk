@@ -53,6 +53,15 @@ class ConversationMemory:
         """Clear conversation history for a session."""
         await self.backend.clear(session_id)
 
+    async def replace_messages(self, session_id: str, messages: List[Dict[str, Any]]) -> None:
+        """Atomically replace all messages for a session."""
+        if hasattr(self.backend, "replace_messages"):
+            await self.backend.replace_messages(session_id, messages)
+        else:
+            await self.backend.clear(session_id)
+            if messages:
+                await self.backend.add_messages(session_id, messages)
+
     async def close(self) -> None:
         """Close backend connection."""
         await self.backend.close()

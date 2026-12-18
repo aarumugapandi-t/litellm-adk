@@ -6,7 +6,7 @@ from pydantic import ValidationError
 
 from litellm_adk.vector.base import VectorItem, VectorSearchResult, VectorStore
 from litellm_adk.vector.retriever import Retriever, RetrievalConfig
-from litellm_adk.memory.backends.postgres import PostgresVectorStore, PostgresVectorStoreConfig
+from litellm_adk.vector.stores.postgres import PostgresVectorStore, PostgresVectorStoreConfig
 from litellm_adk.agent.agent import LiteLLMAgent
 
 

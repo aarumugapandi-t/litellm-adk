@@ -36,8 +36,13 @@ htmlcov/
 
 # Databases & Runtime
 *.db
+.connected_apps_dev.key
 .litellm-adk/
 data
+*.sqlite3*
 
 # Node modules
 node_modules
+
+patch
+plans

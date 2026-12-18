@@ -496,3 +496,68 @@ class LiteLLMModel:
             await litellm.close_litellm_async_clients()
         except Exception as e:
             adk_logger.debug(f"LiteLLM client cleanup note: {e}")
+
+    @classmethod
+    def list_providers(cls) -> List[str]:
+        """List all supported LLM providers from LiteLLM."""
+        if hasattr(litellm, "models_by_provider") and isinstance(litellm.models_by_provider, dict):
+            return sorted(list(litellm.models_by_provider.keys()))
+        return []
+
+    @classmethod
+    def list_models(cls, provider: Optional[str] = None) -> List[str]:
+        """List available models, optionally filtered by provider."""
+        if provider:
+            if hasattr(litellm, "models_by_provider") and isinstance(litellm.models_by_provider, dict):
+                models = litellm.models_by_provider.get(provider.lower())
+                if models:
+                    return sorted(list(models))
+            return []
+
+        if hasattr(litellm, "model_list") and isinstance(litellm.model_list, list):
+            return sorted(list(set(litellm.model_list)))
+        if hasattr(litellm, "model_cost") and isinstance(litellm.model_cost, dict):
+            return sorted(list(litellm.model_cost.keys()))
+        return []
+
+    @classmethod
+    def get_models_by_provider(cls) -> Dict[str, List[str]]:
+        """Return a mapping of provider names to their available models."""
+        if hasattr(litellm, "models_by_provider") and isinstance(litellm.models_by_provider, dict):
+            return {
+                provider: sorted(list(models)) if isinstance(models, (set, list)) else []
+                for provider, models in sorted(litellm.models_by_provider.items())
+            }
+        return {}
+
+    @classmethod
+    def get_model_info(cls, model: str) -> Dict[str, Any]:
+        """Retrieve model metadata, capabilities, context window, and pricing from LiteLLM."""
+        try:
+            return litellm.get_model_info(model)
+        except Exception:
+            if hasattr(litellm, "model_cost") and isinstance(litellm.model_cost, dict):
+                return litellm.model_cost.get(model, {})
+            return {}
+
+
+# Module-level convenience functions
+def list_providers() -> List[str]:
+    """List all supported LLM providers from LiteLLM."""
+    return LiteLLMModel.list_providers()
+
+
+def list_models(provider: Optional[str] = None) -> List[str]:
+    """List available models, optionally filtered by provider."""
+    return LiteLLMModel.list_models(provider=provider)
+
+
+def get_models_by_provider() -> Dict[str, List[str]]:
+    """Return a mapping of provider names to their available models."""
+    return LiteLLMModel.get_models_by_provider()
+
+
+def get_model_info(model: str) -> Dict[str, Any]:
+    """Retrieve model metadata, capabilities, context window, and pricing from LiteLLM."""
+    return LiteLLMModel.get_model_info(model=model)
+

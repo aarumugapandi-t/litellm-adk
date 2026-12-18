@@ -76,46 +76,88 @@ memory = MongoDBMemory(
 
 `LongTermMemory` persists user facts, preferences, and historical interactions across independent sessions. It decouples memory into two specialized tiers:
 
-### Tier 1: Deterministic User Profile Store
-Multi-tenant key-value attributes (user persona, formatting requirements, constraints) strictly partitioned by `user_id`. When an agent turn begins with `user_id`, these profile attributes are **unconditionally loaded** into system instructions, guaranteeing 100% adherence to user preferences without relying on probabilistic semantic retrieval.
+### Tier 1: Deterministic User Profile Store (`ProfilePolicy`)
+Multi-tenant key-value attributes (user persona, formatting requirements, constraints) strictly partitioned by `user_id`. When an agent turn begins with `user_id`, these profile attributes are loaded into context, guaranteeing adherence to user preferences without relying on probabilistic semantic retrieval.
+
+To prevent token bloat as profile attributes accumulate, [`ProfilePolicy`](file:///d:/KiBO/litellm-adk/src/litellm_adk/memory/policy.py) enforces strict token limits and pinned key guarantees:
 
 ```python
-from litellm_adk.memory import LongTermMemory
+from litellm_adk.memory import LongTermMemory, ProfilePolicy
 
-memory = LongTermMemory()
+policy = ProfilePolicy(
+    max_profile_tokens=500,                                         # Hard token cap on profile context
+    always_include_keys={"role", "response_format", "safety_rules"}, # Pinned attributes never evicted
+    gating_strategy="keyword",                                     # Relevance-gated if attributes exceed budget
+)
+
+memory = LongTermMemory(profile_policy=policy)
 
 # Store deterministic persona attributes for user_123
 await memory.add_profile_attribute(
     user_id="user_123",
     key="response_format",
-    value="Always respond in concise markdown tables with code blocks in Python.",
+    value="Always respond in concise bullet points with Python code blocks.",
+    priority=5,
 )
 
 profile = await memory.get_profile("user_123")
 ```
 
-### Tier 2: Episodic Semantic Vector Store
-Unstructured conversational memory, historical decisions, and notes embedded into a `VectorStore`. The agent automatically queries this store using the user's incoming message, injecting only the top-k most relevant historical context chunks.
+### Tier 2: Episodic Semantic Vector Store with Tri-Factor Scoring
+Unstructured conversational memory, historical decisions, and notes embedded into a `VectorStore`. The retrieval engine ranks candidates using a composite tri-factor scoring function:
+
+$$\text{Score}(m) = w_{\text{sim}} \cdot \text{Similarity} + w_{\text{rec}} \cdot e^{-\lambda \Delta t} + w_{\text{sal}} \cdot \text{Salience}$$
+
+- **Exponential Recency Decay**: Recent decisions outrank older, superseded records.
+- **Access Reinforcement**: Every recall automatically refreshes `last_accessed_at` and increments `access_count`.
 
 ```python
-from litellm_adk.memory import LongTermMemory
+from litellm_adk.memory import LongTermMemory, MemoryPolicy
 from litellm_adk.vector import InMemoryVectorStore
 
 vector_store = InMemoryVectorStore()
-memory = LongTermMemory(episodic_store=vector_store)
+episodic_policy = MemoryPolicy(
+    similarity_weight=0.4,
+    recency_weight=0.4,
+    salience_weight=0.2,
+    decay_rate_per_hour=0.01,
+    auto_reinforce=True,
+)
 
-# Store episodic memory chunks tagged by user_id
+memory = LongTermMemory(
+    episodic_store=vector_store,
+    episodic_policy=episodic_policy,
+)
+
+# Store episodic memory chunks with salience metadata
 await memory.add_episodic_memory(
     user_id="user_123",
     content="User migrated production databases from MongoDB to PostgreSQL on AWS RDS in Q3.",
+    salience=8.0,
 )
 
-# Semantic retrieval filtered by user_id
+# Tri-factor semantic retrieval filtered by user_id
 relevant_notes = await memory.search_episodic_memory(
     user_id="user_123",
     query="What database technology does the user deploy in production?",
     limit=3,
 )
+```
+
+### Tier 3: Model-Driven Extraction & Memory Consolidation
+
+- **`SaveMemoryTool`**: Equips the agent with an explicit tool to record durable user preferences or architectural decisions during reasoning turns, preventing raw conversational chatter from being embedded.
+- **`MemoryConsolidator`**: Asynchronous / on-demand pipeline that deduplicates profile attributes and archives low-utility, stale episodic memories older than a configurable threshold.
+
+```python
+from litellm_adk import Agent
+from litellm_adk.memory import create_save_memory_tool
+
+save_tool = create_save_memory_tool(memory)
+agent = Agent(model="gpt-4o", long_term_memory=memory, tools=[save_tool])
+
+# Run periodic background consolidation
+report = await agent.consolidate_memory(user_id="user_123", archive_stale_days=30.0)
 ```
 
 ---

@@ -1,7 +1,7 @@
 import asyncio
 import os
 from litellm_adk import LiteLLMAgent, tool
-from litellm_adk.memory.backends.postgres import PostgresVectorStore, PostgresVectorStoreConfig
+from litellm_adk.vector.stores.postgres import PostgresVectorStore, PostgresVectorStoreConfig
 
 # 1. Define tools
 @tool

@@ -1,10 +1,22 @@
 """Context manager responsible for assembling LLM payloads and enforcing token budgets."""
 
+import json
+from functools import lru_cache
 from typing import Any, Callable, Dict, List, Optional, Union
 import litellm
 
 from ..observability.logger import adk_logger
 from .policy import ContextPolicy, ContextStrategy
+
+
+def _default_token_model() -> str:
+    """Returns the globally configured model name, used as default for token counting.
+
+    Deferred import avoids a circular dependency at module load while ensuring
+    the value is always read from the live settings object (not captured at import).
+    """
+    from ..config.settings import settings
+    return settings.context_token_model or settings.model
 
 
 class ContextManager:
@@ -14,27 +26,40 @@ class ContextManager:
         self.policy = policy or ContextPolicy()
 
     @staticmethod
-    def count_tokens(messages: List[Dict[str, Any]], model: str = "gpt-4") -> int:
+    @lru_cache(maxsize=4096)
+    def _count_serialized(messages_json: str, model: str) -> int:
+        """Caches exact token counts for repeated message blocks across loop turns."""
+        messages = json.loads(messages_json)
+        try:
+            return litellm.token_counter(model=model, messages=messages)
+        except Exception as e:
+            adk_logger.warning(f"Token counting failed for model {model}: {e}. Falling back to estimate.")
+            total_chars = sum(len(str(m.get("content", ""))) for m in messages)
+            return max(1, total_chars // 4)
+
+    @staticmethod
+    def count_tokens(messages: List[Dict[str, Any]], model: Optional[str] = None) -> int:
         """Calculate the number of tokens in a list of messages.
 
         Uses cached 'token_count' if available, otherwise LiteLLM's token_counter.
+        When *model* is not provided the globally configured model is used so that
+        token counts are always consistent with the model that will process the request.
         """
+        if model is None:
+            model = _default_token_model()
+
         if len(messages) == 1 and "token_count" in messages[0]:
             return messages[0]["token_count"]
 
         clean_messages = [{k: v for k, v in m.items() if k != "token_count"} for m in messages]
-        try:
-            return litellm.token_counter(model=model, messages=clean_messages)
-        except Exception as e:
-            adk_logger.warning(f"Token counting failed for model {model}: {e}. Falling back to estimate.")
-            total_chars = sum(len(str(m.get("content", ""))) for m in clean_messages)
-            return max(1, total_chars // 4)
+        messages_json = json.dumps(clean_messages, sort_keys=True, ensure_ascii=False, default=str)
+        return ContextManager._count_serialized(messages_json, model)
 
     @classmethod
     def truncate_history(
         cls,
         messages: List[Dict[str, Any]],
-        model: str = "gpt-4",
+        model: Optional[str] = None,
         max_tokens: Optional[int] = None,
         reserve_tokens: int = 500,
         preserve_system_prompt: bool = True,
@@ -43,6 +68,9 @@ class ContextManager:
         """Truncate history to fit within max_tokens, always preserving the system prompt
         and ensuring atomic sequences (tool calls and results) are never split.
         """
+        if model is None:
+            model = _default_token_model()
+
         if not messages or not max_tokens:
             return list(messages) if messages else []
 
@@ -86,7 +114,17 @@ class ContextManager:
         if current_block:
             blocks.append(current_block)
 
-        # 5. Truncate by block (Keeping the LATEST blocks that fit within allowed_tokens)
+        # 5. Truncate by block (keeping the LATEST blocks that fit within allowed_tokens).
+        #    Block token counts are cached by object identity so each block is counted
+        #    at most once regardless of how many iteration passes this loop makes.
+        block_token_cache: Dict[int, int] = {}
+
+        def _block_tokens(block: List[Dict[str, Any]]) -> int:
+            key = id(block)
+            if key not in block_token_cache:
+                block_token_cache[key] = cls.count_tokens(block, model)
+            return block_token_cache[key]
+
         truncated_blocks: List[List[Dict[str, Any]]] = []
         current_tokens = 0
 
@@ -94,10 +132,10 @@ class ContextManager:
             # Always keep the very last block to ensure the model has something to respond to
             last_block = blocks[-1]
             truncated_blocks.append(last_block)
-            current_tokens += cls.count_tokens(last_block, model)
+            current_tokens += _block_tokens(last_block)
 
             for block in reversed(blocks[:-1]):
-                block_tokens = cls.count_tokens(block, model)
+                block_tokens = _block_tokens(block)
                 if current_tokens + block_tokens > allowed_tokens:
                     break
                 truncated_blocks.insert(0, block)
@@ -116,7 +154,7 @@ class ContextManager:
     def semantic_truncate_history(
         cls,
         messages: List[Dict[str, Any]],
-        model: str = "gpt-4",
+        model: Optional[str] = None,
         max_tokens: Optional[int] = None,
         reserve_tokens: int = 500,
         preserve_system_prompt: bool = True,
@@ -126,6 +164,9 @@ class ContextManager:
 
         while keeping the assistant's final answers, then applies windowed truncation if still over budget.
         """
+        if model is None:
+            model = _default_token_model()
+
         if not messages or not max_tokens:
             return list(messages) if messages else []
 
@@ -160,6 +201,11 @@ class ContextManager:
                 content = msg.get("content")
                 if content:
                     cleaned_older.append({"role": "assistant", "content": content})
+                else:
+                    # Preserve action trace so turn alternation and historical intent are retained
+                    calls = [tc.get("function", {}).get("name", "tool") for tc in msg.get("tool_calls", [])]
+                    call_desc = f"[Action: Invoked {', '.join(calls)}]"
+                    cleaned_older.append({"role": "assistant", "content": call_desc})
             else:
                 cleaned_older.append(msg)
 
@@ -182,7 +228,7 @@ class ContextManager:
     def summarize_history(
         cls,
         messages: List[Dict[str, Any]],
-        model: str = "gpt-4",
+        model: Optional[str] = None,
         max_tokens: Optional[int] = None,
         reserve_tokens: int = 500,
         preserve_system_prompt: bool = True,
@@ -190,9 +236,11 @@ class ContextManager:
         summarize_model: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Summarization strategy: condenses older conversation turns outside preserve_last_n_messages
-
-        into a compact conversation summary block.
+        into a compact conversation summary block preserving core constraints and facts.
         """
+        if model is None:
+            model = _default_token_model()
+
         if not messages or not max_tokens:
             return list(messages) if messages else []
 
@@ -218,6 +266,9 @@ class ContextManager:
         for m in older_turns:
             r = m.get("role", "unknown").capitalize()
             c = str(m.get("content", "")).strip()
+            if not c and m.get("tool_calls"):
+                calls = [tc.get("function", {}).get("name", "tool") for tc in m.get("tool_calls", [])]
+                c = f"[Invoked tools: {', '.join(calls)}]"
             if c:
                 snippet = (c[:50] + "...") if len(c) > 50 else c
                 summary_lines.append(f"- {r}: {snippet}")
@@ -243,10 +294,13 @@ class ContextManager:
             preserve_last_n_messages=preserve_last_n_messages,
         )
 
-    def apply_compaction(self, messages: List[Dict[str, Any]], model: str = "gpt-4") -> List[Dict[str, Any]]:
+    def apply_compaction(self, messages: List[Dict[str, Any]], model: Optional[str] = None) -> List[Dict[str, Any]]:
         """Applies configured compaction strategy to messages based on policy."""
         if not self.policy.max_tokens:
             return messages
+
+        if model is None:
+            model = _default_token_model()
 
         strategy = self.policy.strategy
         if strategy == ContextStrategy.SEMANTIC_TRUNCATION:
@@ -288,10 +342,13 @@ class ContextManager:
         long_term_memories: Optional[List[str]] = None,
         retrieved_documents: Optional[List[str]] = None,
         response_model: Optional[Any] = None,
-        model: str = "gpt-4",
+        model: Optional[str] = None,
         context_obj: Optional[Any] = None,
     ) -> List[Dict[str, Any]]:
         """Builds complete input message payload incorporating instructions, memories, RAG docs, and history."""
+        if model is None:
+            model = _default_token_model()
+
         # 1. Resolve system prompt
         if callable(system_prompt):
             resolved_system = system_prompt(context_obj)
@@ -355,7 +412,7 @@ class ContextManager:
             if not (conversation_history and conversation_history[-1].get("role") == "user" and conversation_history[-1].get("content") in (current_prompt, augmented_prompt)):
                 messages.append({"role": "user", "content": augmented_prompt})
 
-        # 5. Apply context token limits and compaction policy if configured
+        # 6. Apply context token limits and compaction policy if configured
         if self.policy.max_tokens:
             messages = self.apply_compaction(messages=messages, model=model)
 

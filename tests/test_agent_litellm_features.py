@@ -223,3 +223,52 @@ def test_pii_and_secret_redaction():
     assert "sk-abcdef12345678901234567890" not in scrubbed
     assert "[API_KEY_REDACTED]" in scrubbed
     assert "[BEARER_TOKEN_REDACTED]" in scrubbed
+
+
+def test_litellm_model_and_provider_discovery():
+    """Verifies that model and provider discovery functions return valid data from LiteLLM."""
+    from litellm_adk.models import (
+        get_model_info,
+        get_models_by_provider,
+        list_models,
+        list_providers,
+    )
+
+    # 1. Providers listing
+    providers = list_providers()
+    assert isinstance(providers, list)
+    assert len(providers) > 0
+    assert "openai" in providers
+    assert "anthropic" in providers
+
+    # 2. Models by provider
+    models_by_prov = get_models_by_provider()
+    assert isinstance(models_by_prov, dict)
+    assert "openai" in models_by_prov
+    assert len(models_by_prov["openai"]) > 0
+
+    # 3. Models listing (unfiltered and filtered)
+    all_models = list_models()
+    assert isinstance(all_models, list)
+    assert len(all_models) > 0
+
+    openai_models = list_models(provider="openai")
+    assert isinstance(openai_models, list)
+    assert len(openai_models) > 0
+    assert any("gpt-4" in m for m in openai_models)
+
+    # 4. Model info
+    info = get_model_info("gpt-4o")
+    assert isinstance(info, dict)
+    assert info.get("litellm_provider") == "openai"
+
+
+def test_cost_tracker_litellm_integration():
+    """Verifies that CostTracker uses litellm rates accurately."""
+    from litellm_adk.observability.usage import CostTracker
+
+    cost = CostTracker.calculate_cost("gpt-4o", prompt_tokens=1000, completion_tokens=1000)
+    assert cost > 0.0
+    # LiteLLM cost for gpt-4o should be around $0.0025 + $0.01 = $0.0125
+    assert 0.005 <= cost <= 0.02
+

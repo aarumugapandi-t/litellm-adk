@@ -19,7 +19,9 @@ async def main():
     # 2. Instantiate Agent
     agent = Agent(
         name="memory_assistant",
-        model=os.getenv("LITELLM_MODEL", "openai/gpt-4o"),
+        model="command-a-03-2025",  # or "claude-3-5-sonnet", "ollama/llama3", etc.
+                base_url="http://localhost:4000/v1",  # Replace with your actual base URL
+                api_key="sk-1234",  # Replace with your actual
         system_prompt="You are a personal technical assistant.",
     )
     # Inject long-term memory

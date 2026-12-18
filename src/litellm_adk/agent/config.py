@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 import yaml
 
 from ..models.config import ModelConfig
+from ..config.settings import settings
 
 
 class ExecutionConfig(BaseModel):
@@ -64,6 +65,22 @@ class AgentConfig(BaseModel):
     mcp_servers: Optional[List[Union[str, Dict[str, Any], Any]]] = Field(
         default=None,
         description="List of MCP server configurations (dict, URL string, or MCPServerConfig) to auto-discover and mount as tools."
+    )
+    connected_apps: Optional[Any] = Field(
+        default=None,
+        description="Optional ConnectedAppsManager for per-user OAuth-gated MCP integrations."
+    )
+    connected_app_ids: Optional[List[str]] = Field(
+        default=None,
+        description="Optional subset of catalog app_ids exposed to this agent when connected by the user."
+    )
+    tenant_id: Optional[str] = Field(
+        default=None,
+        description="Default tenant_id used when resolving per-user connected apps."
+    )
+    unconnected_app_policy: str = Field(
+        default="hide",
+        description="Behavior for unconnected apps: 'hide', 'prompt_tool', or 'error'."
     )
     sub_agents: Optional[List[Any]] = Field(
         default=None,
@@ -144,7 +161,7 @@ class AgentConfig(BaseModel):
 
         config_dict: Dict[str, Any] = {
             "name": agent_name,
-            "model": primary_model or "gpt-4o",
+            "model": primary_model or settings.model,
             "model_list": model_list if model_list else None,
             "caching": caching_enabled,
             "cache_params": cache_params,
