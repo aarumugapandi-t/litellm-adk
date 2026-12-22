@@ -106,7 +106,7 @@ class HumanApprovalRequired(Event):
 
 
 class MemoryRetrieved(Event):
-    """Fired when relevant long-term or working memories are retrieved."""
+    """Fired when relevant working or session memories are retrieved."""
 
     type: str = "memory.retrieved"
     items: List[str] = Field(default_factory=list)

@@ -22,8 +22,8 @@ flowchart TD
     end
 
     subgraph Storage ["Storage & Retrieval Layers"]
-        Agent <--> ConvMem["Conversation Memory<br/>Multi-Turn Sessions"]
-        Agent <--> LongTermMem["Long-Term Memory<br/>Profile & Episodic Vector"]
+        Agent <--> ConvMem["Conversation Memory<br/>Session-Isolated History"]
+        Agent <--> WorkMem["Working Memory<br/>Per-Run Scratchpad"]
         Agent <--> RAG["Retriever & Vector Store<br/>External Documents"]
     end
 
@@ -45,7 +45,7 @@ flowchart TD
     classDef system fill:#252a34,stroke:#718096,color:#fff
 
     class Agent,Loop agent
-    class ConvMem,LongTermMem memory
+    class ConvMem,WorkMem memory
     class RAG retrieval
     class ContextMgr,Model,ToolExec,HITL,EventBus,Middleware system
 ```
@@ -125,47 +125,40 @@ agent = Agent(
 )
 ```
 
-### 3. Cognitive Memory Architecture
-Execution state and context are structured across specialized, production-ready memory layers:
-- **Native Turn Scratchpad**: The agent loop tracks multi-step reasoning, tool invocations, and tool outputs directly within the native message thread (`user`, `assistant`, `tool`), avoiding redundant string concatenation and context token inflation.
-- **Conversation Memory**: Multi-turn dialogue history with session-level isolation, supported by pluggable backends (In-Memory, SQLAlchemy, MongoDB) and dynamic context compaction (sliding window, summarization, semantic truncation).
-- **Long-Term Cognitive Memory**: Dual-tier persistence across sessions:
-  - **Deterministic User Profile**: Multi-tenant persona, preferences, and operational constraints strictly partitioned by `user_id` and unconditionally loaded into context.
-  - **Episodic Semantic Store**: Vector-embedded historical interactions and knowledge chunks, dynamically retrieved via semantic similarity search.
+### 3. Conversation Memory & Context Management
+Execution context is managed across clean, session-isolated layers without bloating system prompts:
+- **Native Turn Scratchpad**: The agent loop tracks multi-step reasoning, tool invocations, and tool outputs directly within the active message thread (`user`, `assistant`, `tool`).
+- **Conversation Memory**: Session-isolated dialogue history with pluggable backends (`InMemoryMemory`, `FileMemory`, `SQLAlchemyMemory`, `MongoDBMemory`).
+- **Working Memory & Context Compaction**: Transient per-task `WorkingMemory` scratchpads paired with `ContextManager` token budgets (`SLIDING_WINDOW`, `SUMMARIZATION`, `SEMANTIC_TRUNCATION`) and ephemeral `context_placement="user_turn"` RAG injection.
 
 ```python
-from litellm_adk import Agent, LongTermMemory, InMemoryVectorStore
+from litellm_adk import Agent, InMemoryMemory
+from litellm_adk.context import ContextManager, ContextPolicy, ContextStrategy
 
-# 1. Initialize Long-Term Cognitive Memory with vector-backed episodic store
-episodic_store = InMemoryVectorStore()
-memory = LongTermMemory(episodic_store=episodic_store)
-
-# Store deterministic profile constraints for a specific user
-await memory.add_profile_attribute(
-    user_id="user_123",
-    key="coding_style",
-    value="Strict Python type annotations with NumPy docstrings.",
+context_manager = ContextManager(
+    policy=ContextPolicy(
+        max_tokens=4096,
+        strategy=ContextStrategy.SLIDING_WINDOW,
+        preserve_last_n_messages=4,
+        context_placement="user_turn",
+    )
 )
 
-# Store episodic memory chunks indexed via semantic vector search
-await memory.add_episodic_memory(
-    user_id="user_123",
-    content="User prefers PostgreSQL over MongoDB for transactional database workloads.",
-)
-
-# 2. Attach to Agent; user context is automatically injected per turn
 agent = Agent(
     model="openai/gpt-4o",
     system_prompt="You are an expert software architect.",
-    long_term_memory=memory,
+    memory=InMemoryMemory(),
+    context_manager=context_manager,
 )
 
 result = await agent.run(
-    "How should we architect our primary database?",
-    user_id="user_123",
+    "Let's design a PostgreSQL-backed service.",
+    session_id="arch-session-1",
 )
 print(result.text)
 ```
+
+For multi-tenant external integrations, see [MCP Transports, OAuth 2.1 & Connected Apps](./docs/09-mcp-and-connected-apps.md) (supporting `AESGCMEncryptor`, `TokenEncryptor`, `EncryptorProtocol`, `CustomConnectionStore`, `auth_factory`, and per-user isolated `ConnectedAppsManager`).
 
 ### 4. Vector Store & RAG
 Zero-dependency in-memory vector store and retrieval pipeline out of the box:
@@ -250,8 +243,8 @@ result = await supervisor.run("Research quicksort algorithm and implement it.")
 src/litellm_adk/
 ├── agent/            # Agent orchestrator, loop, config, state, result, output parser
 ├── models/           # LiteLLM gateway, Model protocol, ModelConfig
-├── tools/            # First-class Tool abstraction, registry, executor, permissions
-├── memory/           # Conversation, Long-term cognitive memory (Profile + Episodic), MemoryPolicy
+├── tools/            # Tool abstraction, registry, executor, MCP, Connected Apps & encrypted stores
+├── memory/           # ConversationMemory, WorkingMemory, InMemory/File/SQLAlchemy/MongoDB, VectorStore
 ├── vector/           # VectorStore, Embedder, Retriever (RAG)
 ├── context/          # ContextManager, token budgeting, ContextPolicy
 ├── human/            # ConsoleHumanLoop, CallbackHumanLoop, ApprovalManager

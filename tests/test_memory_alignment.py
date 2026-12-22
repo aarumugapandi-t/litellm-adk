@@ -8,7 +8,6 @@ from litellm_adk.context import (
     ContextStrategy,
 )
 from litellm_adk.memory.working import WorkingMemory
-from litellm_adk.memory.long_term import LongTermMemory
 from litellm_adk.memory.conversation import ConversationMemory
 from litellm_adk.vector import InMemoryVectorStore, Retriever
 from litellm_adk.agent import Agent
@@ -163,14 +162,12 @@ def test_ephemeral_rag_context_placement_in_user_turn():
         system_prompt="You are a helpful assistant.",
         conversation_history=[],
         current_prompt="What is my favorite color?",
-        long_term_memories=["Favorite color: Emerald Green"],
         retrieved_documents=["Fact: Emerald Green is a vibrant shade of green."],
     )
 
-    # 1. System prompt should contain long-term persistent memories, but NOT retrieved docs
+    # 1. System prompt should stay clean when RAG context uses user_turn placement
     system_content = messages[0]["content"]
-    assert "### Long-Term Memory / Known Facts:" in system_content
-    assert "Favorite color: Emerald Green" in system_content
+    assert "### Retrieved Reference Context:" not in system_content
     assert "### Retrieved Reference Context:" not in system_content
 
     # 2. User turn should contain the ephemeral <context> block wrapped around the question
@@ -214,15 +211,12 @@ async def test_working_memory_lifecycle_and_pruning_in_agent():
     retriever = Retriever(vector_store=vector_store, top_k=1)
 
     working_memory = WorkingMemory()
-    long_term_memory = LongTermMemory()
-    await long_term_memory.add_fact("location", "New York")
 
     agent = Agent(
         model="gpt-4o",
         api_key="sk-test",
         retriever=retriever,
         working_memory=working_memory,
-        long_term_memory=long_term_memory,
     )
 
     with patch("litellm.acompletion", new_callable=AsyncMock, return_value=mock_resp):
@@ -243,7 +237,7 @@ async def test_working_memory_lifecycle_and_pruning_in_agent():
 
 @pytest.mark.asyncio
 async def test_documentation_snippet_compatibility():
-    """Executes the exact snippets from docs/08-memory-context-management.md to guarantee 100% compliance."""
+    """Executes the exact snippets from docs/05-memory-context-management.md to guarantee 100% compliance."""
     # Snippet 1: Section 3 ContextManager with ContextPolicy
     context_mgr = ContextManager(
         policy=ContextPolicy(

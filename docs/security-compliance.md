@@ -2,7 +2,7 @@
 
 Deploying LLMs into enterprise production requires strict adherence to data privacy standards, sandbox isolation, and comprehensive visibility.
 
-For the complete technical guide, see [**11. Middleware, Security & Caching**](./11-middleware-security-caching.md).
+For the complete technical guide, see [**08. Middleware, Security & Caching**](./08-middleware-security-caching.md).
 
 ---
 

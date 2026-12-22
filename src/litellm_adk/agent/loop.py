@@ -70,14 +70,11 @@ class AgentLoop:
         conversation_history: List[Dict[str, Any]],
         images: Optional[List[str]] = None,
         developer_prompt: Optional[str] = None,
-        long_term_memories: Optional[List[str]] = None,
         retrieved_documents: Optional[List[str]] = None,
         response_model: Optional[Type[BaseModel]] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
         agent_name: str = "Agent",
         stream: bool = False,
-        memory_retriever: Optional[Any] = None,
-        memory_retrieval_mode: str = "static",
         **kwargs: Any,
     ) -> AgentResult:
         """Executes the loop synchronously until completion or terminal condition."""
@@ -140,8 +137,7 @@ class AgentLoop:
                 else:
                     initial_user_content = prompt
 
-                if not (local_messages and local_messages[-1].get("role") == "user" and local_messages[-1].get("content") == initial_user_content):
-                    local_messages.append({"role": "user", "content": initial_user_content})
+                local_messages.append({"role": "user", "content": initial_user_content})
 
         repair_attempts = 0
 
@@ -158,53 +154,10 @@ class AgentLoop:
                     )
 
                 # 1. OBSERVE & ASSEMBLE CONTEXT
-                # In per_iteration mode, re-fetch episodic memories from the live
-                # last user-turn text so the injected context stays fresh across
-                # multi-step tool calls rather than reflecting a stale pre-loop snapshot.
-                active_long_term_memories = long_term_memories
-                if (
-                    memory_retrieval_mode == "per_iteration"
-                    and memory_retriever is not None
-                ):
-                    # Extract the most recent user message text from the live message list
-                    current_query: Optional[str] = None
-                    for msg in reversed(local_messages):
-                        if msg.get("role") == "user":
-                            raw_content = msg.get("content", "")
-                            if isinstance(raw_content, str):
-                                current_query = raw_content
-                            elif isinstance(raw_content, list):
-                                # Multimodal — extract first text part
-                                for part in raw_content:
-                                    if isinstance(part, dict) and part.get("type") == "text":
-                                        current_query = part.get("text", "")
-                                        break
-                            break
-
-                    if current_query:
-                        try:
-                            episodic_refresh = await memory_retriever(current_query)
-                            if episodic_refresh:
-                                # Prepend pinned static profile entries (long_term_memories may
-                                # already contain them) and append fresh episodic results.
-                                # De-duplicate by using a set of seen strings.
-                                seen: set = set(long_term_memories or [])
-                                merged = list(long_term_memories or [])
-                                for entry in episodic_refresh:
-                                    if entry not in seen:
-                                        merged.append(entry)
-                                        seen.add(entry)
-                                active_long_term_memories = merged
-                        except Exception:
-                            # Non-fatal: fall back to the static snapshot on retrieval failure
-                            pass
-
-
                 assembled_messages = self.context_manager.assemble_messages(
                     system_prompt=system_prompt,
                     conversation_history=local_messages,
                     developer_prompt=developer_prompt,
-                    long_term_memories=active_long_term_memories,
                     retrieved_documents=retrieved_documents,
                     response_model=response_model,
                     model=self.model.model_name,
@@ -574,13 +527,10 @@ class AgentLoop:
         conversation_history: List[Dict[str, Any]],
         images: Optional[List[str]] = None,
         developer_prompt: Optional[str] = None,
-        long_term_memories: Optional[List[str]] = None,
         retrieved_documents: Optional[List[str]] = None,
         response_model: Optional[Type[BaseModel]] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
         agent_name: str = "Agent",
-        memory_retriever: Optional[Any] = None,
-        memory_retrieval_mode: str = "static",
         **kwargs: Any,
     ) -> AsyncIterator[Event]:
         """Runs the agent and yields live events as they occur."""
@@ -595,14 +545,11 @@ class AgentLoop:
                 conversation_history=conversation_history,
                 images=images,
                 developer_prompt=developer_prompt,
-                long_term_memories=long_term_memories,
                 retrieved_documents=retrieved_documents,
                 response_model=response_model,
                 tools=tools,
                 agent_name=agent_name,
                 stream=True,
-                memory_retriever=memory_retriever,
-                memory_retrieval_mode=memory_retrieval_mode,
                 tool_executor=kwargs.pop("tool_executor", None),
             )
         )

@@ -1,18 +1,31 @@
 import asyncio
+import os
 from litellm_adk import LiteLLMAgent, tool
+from litellm_adk.context import ContextManager, ContextPolicy, ContextStrategy
+
 
 async def main():
-    # 1. Setup small context limit (e.g. 400 tokens) to force truncation
+    # 1. Setup small context limit (e.g. 400 tokens) to force truncation while keeping system prompt cache-friendly
     @tool
     def get_weather(city: str):
         """Get weather info."""
         return f"The weather in {city} is sunny."
 
+    context_mgr = ContextManager(
+        policy=ContextPolicy(
+            max_tokens=400,
+            strategy=ContextStrategy.SLIDING_WINDOW,
+            preserve_system_prompt=True,
+            preserve_last_n_messages=2,
+            context_placement="user_turn",
+        )
+    )
+
     agent = LiteLLMAgent(
-        model="command-a-03-2025",
-        api_key="sk-1234",
-        base_url="http://localhost:9000/v1",
-        max_context_tokens=400, # Small limit to trigger context window management
+        model=os.getenv("LITELLM_MODEL", "command-a-03-2025"),
+        api_key=os.getenv("LITELLM_API_KEY", "sk-1234"),
+        base_url=os.getenv("LITELLM_BASE_URL", "http://localhost:4000/v1"),
+        context_manager=context_mgr,
         system_prompt="You are a helpful assistant. Keep your answers brief.",
         tools=[get_weather],
     )

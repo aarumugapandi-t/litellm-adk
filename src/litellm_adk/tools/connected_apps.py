@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import secrets
 import time
@@ -45,6 +46,26 @@ class OAuthStateError(PermissionError):
     """Raised when an OAuth callback state is invalid, expired, replayed, or belongs to another user."""
 
 
+class ConnectedAppConfigError(RuntimeError):
+    """Raised when a ConnectedAppSpec is missing required OAuth client registration settings."""
+
+
+def _apply_token_client_auth(
+    form_data: Dict[str, str],
+    client_id: Optional[str],
+    client_secret: Optional[str],
+    auth_method: Optional[str],
+) -> Optional[httpx.BasicAuth]:
+    """Attaches OAuth client credentials using either Basic Auth or form body fields."""
+    if auth_method == "client_secret_basic" and client_id and client_secret:
+        return httpx.BasicAuth(client_id, client_secret)
+    if client_id:
+        form_data["client_id"] = client_id
+    if client_secret:
+        form_data["client_secret"] = client_secret
+    return None
+
+
 class ConnectedAppSpec(BaseModel):
     """Global catalog definition for an external MCP integration (contains no user tokens)."""
 
@@ -53,7 +74,24 @@ class ConnectedAppSpec(BaseModel):
     description: str = Field(default="", description="Short description of the app capabilities.")
     url: str = Field(..., description="Remote MCP server endpoint URL.")
     transport: Literal["http", "sse"] = Field(default="http", description="MCP transport protocol.")
-    auth_type: Literal["oauth2", "bearer"] = Field(default="oauth2", description="Authentication type.")
+    auth_type: Literal["oauth2", "bearer", "api_key", "custom"] = Field(
+        default="oauth2",
+        description="Authentication type: 'oauth2', 'bearer', 'api_key', or 'custom' (with auth_factory).",
+    )
+    auth_header_name: Optional[str] = Field(
+        default=None,
+        description="HTTP header name for 'api_key' auth (defaults to 'X-API-Key').",
+    )
+    auth_scheme: Optional[str] = Field(
+        default=None,
+        description="Optional auth scheme prefix (e.g. 'Bearer' or 'Token').",
+    )
+    auth_factory: Optional[Callable[["ConnectedAppSpec", ScopedUserTokenStorage], Any]] = Field(
+        default=None,
+        exclude=True,
+        repr=False,
+        description="Optional factory (sync or async) returning a custom httpx.Auth handler per user.",
+    )
     scopes: Optional[str] = Field(default=None, description="Space-delimited OAuth scopes.")
     redirect_uri: Optional[str] = Field(
         default=None,
@@ -158,20 +196,22 @@ class UserScopedOAuthAuth(httpx.Auth):
             client_secret = self.app.client_secret or (
                 getattr(client_info, "client_secret", None) if client_info else None
             )
+            auth_method = (
+                meta.get("token_endpoint_auth_method")
+                or (getattr(client_info, "token_endpoint_auth_method", None) if client_info else None)
+            )
 
             form_data: Dict[str, str] = {
                 "grant_type": "refresh_token",
                 "refresh_token": refresh_token,
             }
-            if client_id:
-                form_data["client_id"] = client_id
-            if client_secret:
-                form_data["client_secret"] = client_secret
+            client_auth = _apply_token_client_auth(form_data, client_id, client_secret, auth_method)
 
             async with self._http_client_factory() as client:
                 resp = await client.post(
                     token_endpoint,
                     data=form_data,
+                    auth=client_auth,
                     headers={"Accept": "application/json"},
                 )
 
@@ -193,6 +233,48 @@ class UserScopedOAuthAuth(httpx.Auth):
             return new_tokens
 
 
+class UserScopedCredentialAuth(httpx.Auth):
+    """httpx.Auth handler attaching encrypted per-user Bearer tokens or API keys."""
+
+    requires_request_body = False
+    requires_response_body = True
+
+    def __init__(self, app: ConnectedAppSpec, storage: ScopedUserTokenStorage) -> None:
+        self.app = app
+        self.storage = storage
+
+    async def _resolve_secret(self) -> str:
+        tokens = await self.storage.get_tokens()
+        if tokens is not None and getattr(tokens, "access_token", None):
+            return str(tokens.access_token)
+        creds = await self.storage.get_credentials()
+        for key in ("api_key", "token", "access_token"):
+            val = creds.get(key)
+            if val:
+                return str(val)
+        raise AppNotConnectedError(self.app.app_id, self.storage.user_id, self.storage.tenant_id)
+
+    async def async_auth_flow(self, request: httpx.Request):
+        secret = await self._resolve_secret()
+        if self.app.auth_type == "api_key":
+            header_name = self.app.auth_header_name or "X-API-Key"
+            request.headers[header_name] = f"{self.app.auth_scheme} {secret}" if self.app.auth_scheme else secret
+        else:
+            scheme = self.app.auth_scheme or "Bearer"
+            request.headers["Authorization"] = f"{scheme} {secret}"
+
+        response = yield request
+        if response.status_code == 401:
+            await response.aread()
+            await self.storage.set_status("expired")
+            raise AppNotConnectedError(
+                self.app.app_id,
+                self.storage.user_id,
+                self.storage.tenant_id,
+                message=f"Credentials for app '{self.app.app_id}' were rejected (401); please reconnect.",
+            )
+
+
 @dataclass
 class _PooledClientEntry:
     client: BaseMCPClient
@@ -212,6 +294,7 @@ class ConnectedAppsManager:
         pool_max_clients: int = 256,
         pool_idle_ttl_seconds: float = 900.0,
         http_client_factory: Optional[Callable[[], httpx.AsyncClient]] = None,
+        auth_factory: Optional[Callable[[ConnectedAppSpec, ScopedUserTokenStorage], Any]] = None,
     ) -> None:
         self._apps: Dict[str, ConnectedAppSpec] = {app.app_id: app for app in apps}
         self.backend = backend
@@ -220,6 +303,7 @@ class ConnectedAppsManager:
         self.pool_max_clients = max(1, pool_max_clients)
         self.pool_idle_ttl_seconds = pool_idle_ttl_seconds
         self._http_client_factory = http_client_factory
+        self._auth_factory = auth_factory
         self._pool: OrderedDict[tuple[str, str, str], _PooledClientEntry] = OrderedDict()
         self._pool_lock = asyncio.Lock()
 
@@ -316,6 +400,10 @@ class ConnectedAppsManager:
                                 "token_endpoint": app.token_endpoint or meta["token_endpoint"],
                                 "registration_endpoint": app.registration_endpoint or meta.get("registration_endpoint"),
                                 "revocation_endpoint": app.revocation_endpoint or meta.get("revocation_endpoint"),
+                                "token_endpoint_auth_methods_supported": meta.get("token_endpoint_auth_methods_supported"),
+                                "client_id_metadata_document_supported": bool(
+                                    meta.get("client_id_metadata_document_supported")
+                                ),
                             }
                 except Exception:
                     continue
@@ -334,20 +422,32 @@ class ConnectedAppsManager:
         from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata
         from pydantic import AnyUrl
 
-        existing = await storage.get_client_info()
-        if existing is not None and getattr(existing, "client_id", None):
-            return {
-                "client_id": existing.client_id,
-                "client_secret": getattr(existing, "client_secret", None),
-                "token_endpoint_auth_method": getattr(existing, "token_endpoint_auth_method", None),
-            }
-
         if app.client_id:
+            auth_method = "none"
+            if app.client_secret:
+                supported = endpoints.get("token_endpoint_auth_methods_supported") or []
+                if "client_secret_basic" in supported and "client_secret_post" not in supported:
+                    auth_method = "client_secret_basic"
+                else:
+                    auth_method = "client_secret_post"
             return {
                 "client_id": app.client_id,
                 "client_secret": app.client_secret,
-                "token_endpoint_auth_method": "client_secret_post" if app.client_secret else "none",
+                "token_endpoint_auth_method": auth_method,
             }
+
+        existing = await storage.get_client_info()
+        if existing is not None and getattr(existing, "client_id", None):
+            secret_exp = getattr(existing, "client_secret_expires_at", None)
+            existing_uris = [str(u) for u in (getattr(existing, "redirect_uris", None) or [])]
+            is_expired = bool(secret_exp and float(secret_exp) > 0 and float(secret_exp) <= time.time())
+            uri_matches = (not existing_uris) or (redirect_uri in existing_uris)
+            if not is_expired and uri_matches:
+                return {
+                    "client_id": existing.client_id,
+                    "client_secret": getattr(existing, "client_secret", None),
+                    "token_endpoint_auth_method": getattr(existing, "token_endpoint_auth_method", None),
+                }
 
         if app.client_metadata_url:
             return {
@@ -358,8 +458,15 @@ class ConnectedAppsManager:
 
         reg_url = endpoints.get("registration_endpoint")
         if not reg_url:
-            raise RuntimeError(
-                f"App '{app.app_id}' has no pre-configured client_id and advertises no registration_endpoint."
+            raise ConnectedAppConfigError(
+                f"App '{app.app_id}' ({app.url}) does not advertise an OAuth registration_endpoint "
+                f"(Dynamic Client Registration). Register an OAuth app in the provider's developer portal "
+                f"and set 'client_id' (plus 'client_secret' if confidential) on ConnectedAppSpec"
+                + (
+                    " or set 'client_metadata_url' (CIMD supported)."
+                    if endpoints.get("client_id_metadata_document_supported")
+                    else "."
+                )
             )
 
         metadata = OAuthClientMetadata(
@@ -378,6 +485,14 @@ class ConnectedAppsManager:
             )
             resp.raise_for_status()
             client_info = OAuthClientInformationFull.model_validate(resp.json())
+
+        returned_uris = [str(u) for u in (getattr(client_info, "redirect_uris", None) or [])]
+        if returned_uris and redirect_uri not in returned_uris:
+            raise ConnectedAppConfigError(
+                f"App '{app.app_id}' OAuth dynamic registration does not allow redirect_uri={redirect_uri!r}. "
+                f"Provider allowlisted redirect_uris={returned_uris}. Use an allowlisted redirect_uri or "
+                f"configure a pre-registered 'client_id' on ConnectedAppSpec."
+            )
 
         await storage.set_client_info(client_info)
         return {
@@ -398,6 +513,10 @@ class ConnectedAppsManager:
 
         norm_tenant, norm_user = _require_identity(tenant_id, user_id, app_id)
         app = self.get_app(app_id)
+        if app.auth_type != "oauth2":
+            raise ConnectedAppConfigError(
+                f"App '{app_id}' uses auth_type={app.auth_type!r}; use connect_with_credentials() instead of OAuth."
+            )
         resolved_redirect = redirect_uri or app.redirect_uri or self.default_redirect_uri
         if not resolved_redirect:
             raise ValueError(f"A redirect_uri is required to connect app '{app_id}'.")
@@ -462,19 +581,54 @@ class ConnectedAppsManager:
         code: str,
         state: str,
         tenant_id: Optional[str] = "default",
+        expected_app_id: Optional[str] = None,
     ) -> UserConnectionInfo:
         """Validates OAuth callback state against the logged-in user and stores encrypted tokens."""
+        norm_tenant, norm_user = _require_identity(tenant_id, user_id)
+        return await self._complete_connect_impl(
+            code=code,
+            state=state,
+            expected_identity=(norm_tenant, norm_user),
+            expected_app_id=expected_app_id,
+        )
+
+    async def complete_connect_by_state(
+        self,
+        code: str,
+        state: str,
+        expected_app_id: Optional[str] = None,
+    ) -> UserConnectionInfo:
+        """Completes an OAuth callback using the single-use CSPRNG state when no user header/cookie is present."""
+        return await self._complete_connect_impl(
+            code=code,
+            state=state,
+            expected_identity=None,
+            expected_app_id=expected_app_id,
+        )
+
+    async def _complete_connect_impl(
+        self,
+        code: str,
+        state: str,
+        expected_identity: Optional[tuple[str, str]],
+        expected_app_id: Optional[str] = None,
+    ) -> UserConnectionInfo:
         from mcp.shared.auth import OAuthToken
 
-        norm_tenant, norm_user = _require_identity(tenant_id, user_id)
         if not code:
             raise OAuthStateError("Missing OAuth authorization code.")
 
         pending = await self.backend.consume_oauth_state(state)
         if pending is None:
             raise OAuthStateError("OAuth state is invalid, expired, or already used.")
-        if pending.user_id != norm_user or pending.tenant_id != norm_tenant:
-            raise OAuthStateError("OAuth callback state does not match the authenticated user.")
+        if expected_app_id and pending.app_id != expected_app_id:
+            raise OAuthStateError("OAuth callback app_id mismatch.")
+        if expected_identity is not None:
+            norm_tenant, norm_user = expected_identity
+            if pending.user_id != norm_user or pending.tenant_id != norm_tenant:
+                raise OAuthStateError("OAuth callback state does not match the authenticated user.")
+        else:
+            norm_tenant, norm_user = pending.tenant_id, pending.user_id
 
         app = self.get_app(pending.app_id)
         if not pending.token_endpoint or not pending.client_id:
@@ -484,17 +638,21 @@ class ConnectedAppsManager:
             "grant_type": "authorization_code",
             "code": code,
             "redirect_uri": pending.redirect_uri,
-            "client_id": pending.client_id,
             "code_verifier": pending.code_verifier,
             "resource": app.url,
         }
-        if pending.client_secret:
-            form_data["client_secret"] = pending.client_secret
+        client_auth = _apply_token_client_auth(
+            form_data,
+            pending.client_id,
+            pending.client_secret,
+            pending.token_endpoint_auth_method,
+        )
 
         async with self._make_http_client(app.timeout) as client:
             resp = await client.post(
                 pending.token_endpoint,
                 data=form_data,
+                auth=client_auth,
                 headers={"Accept": "application/json"},
             )
             resp.raise_for_status()
@@ -506,12 +664,17 @@ class ConnectedAppsManager:
                 "token_endpoint": pending.token_endpoint,
                 "authorization_endpoint": pending.authorization_endpoint,
                 "revocation_endpoint": pending.revocation_endpoint,
+                "token_endpoint_auth_method": pending.token_endpoint_auth_method,
             }
         )
         await storage.set_tokens(tokens)
         await self._evict_client(norm_tenant, norm_user, app.app_id)
 
         rec = await self.backend.get_connection_record(norm_tenant, norm_user, app.app_id)
+        return self._to_connection_info(app, rec)
+
+    @staticmethod
+    def _to_connection_info(app: ConnectedAppSpec, rec: Optional[Any]) -> UserConnectionInfo:
         return UserConnectionInfo(
             app_id=app.app_id,
             name=app.name,
@@ -521,6 +684,50 @@ class ConnectedAppsManager:
             connected_at=rec.connected_at if rec else time.time(),
             expires_at=rec.expires_at if rec else None,
         )
+
+    async def connect_with_credentials(
+        self,
+        user_id: Optional[str],
+        app_id: str,
+        *,
+        access_token: Optional[str] = None,
+        credentials: Optional[Dict[str, Any]] = None,
+        scopes: Optional[str] = None,
+        expires_in: Optional[float] = None,
+        tenant_id: Optional[str] = "default",
+    ) -> UserConnectionInfo:
+        """Connects an app for a specific user using encrypted API keys, Bearer tokens, or custom credentials."""
+        from mcp.shared.auth import OAuthToken
+
+        norm_tenant, norm_user = _require_identity(tenant_id, user_id, app_id)
+        app = self.get_app(app_id)
+        if app.auth_type == "custom" and not (app.auth_factory or self._auth_factory):
+            raise ConnectedAppConfigError(
+                f"App '{app_id}' uses auth_type='custom' and requires an 'auth_factory'."
+            )
+        if not access_token and not credentials:
+            raise ValueError("Either 'access_token' or 'credentials' must be provided.")
+
+        storage = self.backend.for_user(norm_tenant, norm_user, app.app_id)
+        resolved_scopes = scopes if scopes is not None else app.scopes
+        if credentials is not None:
+            await storage.set_credentials(
+                credentials,
+                scopes=resolved_scopes,
+                expires_in=expires_in,
+            )
+        if access_token is not None:
+            tokens = OAuthToken(
+                access_token=access_token,
+                token_type="Bearer",
+                expires_in=int(expires_in) if expires_in is not None else None,
+                scope=resolved_scopes,
+            )
+            await storage.set_tokens(tokens)
+
+        await self._evict_client(norm_tenant, norm_user, app.app_id)
+        rec = await self.backend.get_connection_record(norm_tenant, norm_user, app.app_id)
+        return self._to_connection_info(app, rec)
 
     async def disconnect(
         self,
@@ -609,11 +816,7 @@ class ConnectedAppsManager:
             return entry
 
         storage = self.backend.for_user(tenant_id, user_id, app.app_id)
-        auth_handler = UserScopedOAuthAuth(
-            app=app,
-            storage=storage,
-            http_client_factory=self._http_client_factory,
-        )
+        auth_handler = await self._resolve_auth_handler(app, storage)
         if app.transport == "sse":
             client: BaseMCPClient = SSEMCPClient(
                 url=app.url,
@@ -648,6 +851,34 @@ class ConnectedAppsManager:
                 pass
 
         return new_entry
+
+    async def _resolve_auth_handler(
+        self,
+        app: ConnectedAppSpec,
+        storage: ScopedUserTokenStorage,
+    ) -> httpx.Auth:
+        factory = app.auth_factory or self._auth_factory
+        if factory is not None:
+            auth_obj = factory(app, storage)
+            if inspect.isawaitable(auth_obj):
+                auth_obj = await auth_obj
+            if not isinstance(auth_obj, httpx.Auth):
+                raise ConnectedAppConfigError(
+                    f"auth_factory for app '{app.app_id}' must return an httpx.Auth instance."
+                )
+            return auth_obj
+
+        if app.auth_type == "oauth2":
+            return UserScopedOAuthAuth(
+                app=app,
+                storage=storage,
+                http_client_factory=self._http_client_factory,
+            )
+        if app.auth_type in ("bearer", "api_key"):
+            return UserScopedCredentialAuth(app=app, storage=storage)
+        raise ConnectedAppConfigError(
+            f"App '{app.app_id}' uses auth_type='custom' and requires an 'auth_factory'."
+        )
 
     def _wrap_user_bound_tool(
         self,

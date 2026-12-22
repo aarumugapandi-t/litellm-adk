@@ -3,9 +3,9 @@
 This guide covers advanced enterprise topologies in the LiteLLM ADK, including supervisor coordination, dynamic control handoffs, and human-in-the-loop authorization.
 
 For the complete technical references, see:
-- [**10. Multi-Agent Orchestration & Handoffs**](./10-multi-agent-orchestration.md)
-- [**09. Human-in-the-Loop & Approvals**](./09-human-in-the-loop-and-approvals.md)
-- [**06. Workflow Orchestration Engine**](./06-workflow-orchestration-engine.md)
+- [**07. Multi-Agent Orchestration & Handoffs**](./07-multi-agent-orchestration.md)
+- [**06. Human-in-the-Loop & Approvals**](./06-human-in-the-loop-and-approvals.md)
+- [**09. MCP Transports, OAuth 2.1 & Connected Apps**](./09-mcp-and-connected-apps.md)
 
 ---
 

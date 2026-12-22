@@ -40,3 +40,63 @@ def test_atomic_truncation_keeps_tool_pair():
     
     roles = [m["role"] for m in truncated]
     assert roles == ["system", "user", "assistant", "tool", "user"]
+
+
+def test_context_manager_user_turn_rag_across_tool_iterations():
+    from litellm_adk.context import ContextManager, ContextPolicy
+
+    policy = ContextPolicy(context_placement="user_turn")
+    cm = ContextManager(policy=policy)
+
+    history = [
+        {"role": "user", "content": "Where is my order?"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "name": "lookup", "content": "Order #42 shipped."},
+    ]
+    original_user_text = history[0]["content"]
+
+    assembled = cm.assemble_messages(
+        system_prompt="You are helpful.",
+        conversation_history=history,
+        retrieved_documents=["Policy: Shipping takes 2 days."],
+    )
+
+    assert assembled[0]["content"] == "You are helpful."
+    assert "<context>" in assembled[1]["content"]
+    assert "Shipping takes 2 days." in assembled[1]["content"]
+    assert assembled[1]["content"].endswith("Where is my order?")
+    # Original conversation_history must not be mutated
+    assert history[0]["content"] == original_user_text
+
+
+def test_context_manager_user_turn_rag_multimodal_user_message():
+    from litellm_adk.context import ContextManager, ContextPolicy
+
+    cm = ContextManager(policy=ContextPolicy(context_placement="user_turn"))
+    history = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "What is in this screenshot?"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "name": "ocr", "content": "Invoice #9"},
+    ]
+
+    assembled = cm.assemble_messages(
+        system_prompt="Vision helper.",
+        conversation_history=history,
+        retrieved_documents=["Invoice retention is 7 years."],
+    )
+
+    user_parts = assembled[1]["content"]
+    assert isinstance(user_parts, list)
+    assert "<context>" in user_parts[0]["text"]
+    assert "What is in this screenshot?" in user_parts[0]["text"]
+    # Input list dict must not be mutated
+    assert history[0]["content"][0]["text"] == "What is in this screenshot?"

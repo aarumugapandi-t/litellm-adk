@@ -94,40 +94,23 @@ if __name__ == "__main__":
 
 ---
 
-## 4. Quickstart 2: Launching the Visual Canvas Studio
+## 4. Quickstart 2: Multi-Tenant MCP & Connected Apps Server
 
-The ADK includes a web-based Canvas Studio powered by React and React Flow for visual drag-and-drop workflow editing.
+To expose user-scoped external MCP apps (OAuth 2.1, API keys, or custom `httpx.Auth`) via FastAPI:
 
-### Start the Server
-```bash
-python -m litellm_adk.server
+```powershell
+# Optional FastAPI extras
+pip install "litellm-adk[fastapi]"
+
+# Start the example multi-tenant server
+uvicorn examples.connected_apps_server:app --reload
 ```
-Or use the CLI:
-```bash
-litellm-adk serve --port 8000 --reload
-```
 
-Open your browser at `http://localhost:8000`. You will see:
-- Visual workflow canvas with drag-and-drop nodes.
-- Palette for Triggers, Agents, Dynamic Tools, and Logic components.
-- Top action bar with **"✨ Prompt to Agent"** studio.
-- Live execution monitor with WebSocket step-by-step streaming.
+See [**09. MCP Transports, OAuth 2.1 & Connected Apps**](./09-mcp-and-connected-apps.md) for custom encrypted storage (`CustomConnectionStore`), `AESGCMEncryptor`, and `auth_factory` setup.
 
 ---
 
-## 5. Quickstart 3: Prompt-to-Agent Studio
-
-1. Click **"✨ Prompt to Agent"** in the top navigation bar.
-2. Enter a natural language request, for example:
-   > *"Create a customer greeter agent with a personalized greeting tool"*
-3. Click **"Generate Architecture"**:
-   - The Master Agent parses intent, creates `GreeterAgent`, synthesizes `generate_greeting` with safe Python code, and generates the canvas wiring.
-4. Click **"Apply to Canvas & Wire"**.
-5. Click **"▶ Test Run"** to run the workflow and view live execution outputs!
-
----
-
-## 6. Running Tests & Validation
+## 5. Running Tests & Validation
 
 Run the test suite using `pytest`:
 

@@ -77,6 +77,10 @@ class MCPOAuthConfig(BaseModel):
         le=65535,
         description="Local loopback port for OAuth redirect URI (0 picks an ephemeral free port).",
     )
+    redirect_host: Literal["127.0.0.1", "localhost"] = Field(
+        default="127.0.0.1",
+        description="Loopback host used in redirect_uri ('127.0.0.1' or 'localhost').",
+    )
     callback_path: str = Field(
         default="/oauth/callback",
         description="Path on 127.0.0.1 receiving the OAuth authorization code callback.",
@@ -294,8 +298,12 @@ class LoopbackOAuthServer:
         port: int = 0,
         callback_path: str = "/oauth/callback",
         timeout: float = 300.0,
+        host: Literal["127.0.0.1", "localhost"] = "127.0.0.1",
     ) -> None:
+        if host not in ("127.0.0.1", "localhost"):
+            raise ValueError("LoopbackOAuthServer host must be '127.0.0.1' or 'localhost'.")
         self.port = _pick_free_loopback_port(port)
+        self.host = host
         self.callback_path = callback_path if callback_path.startswith("/") else f"/{callback_path}"
         self.timeout = timeout
         self._server: Optional[asyncio.AbstractServer] = None
@@ -303,20 +311,29 @@ class LoopbackOAuthServer:
 
     @property
     def redirect_uri(self) -> str:
-        return f"http://127.0.0.1:{self.port}{self.callback_path}"
+        return f"http://{self.host}:{self.port}{self.callback_path}"
 
     async def start(self) -> None:
-        """Starts listening on 127.0.0.1 if not already active."""
+        """Starts listening on loopback if not already active."""
         if self._server is not None:
             return
         loop = asyncio.get_running_loop()
         self._result_future = loop.create_future()
-        self._server = await asyncio.start_server(
-            self._handle_connection,
-            host="127.0.0.1",
-            port=self.port,
-            reuse_address=True,
-        )
+        bind_hosts: Union[str, list[str]] = ["127.0.0.1", "::1"] if self.host == "localhost" else "127.0.0.1"
+        try:
+            self._server = await asyncio.start_server(
+                self._handle_connection,
+                host=bind_hosts,
+                port=self.port,
+                reuse_address=True,
+            )
+        except OSError:
+            self._server = await asyncio.start_server(
+                self._handle_connection,
+                host="127.0.0.1",
+                port=self.port,
+                reuse_address=True,
+            )
         sockets = self._server.sockets
         if sockets:
             self.port = int(sockets[0].getsockname()[1])
@@ -459,6 +476,7 @@ def create_mcp_oauth_provider(
         port=preferred_port,
         callback_path=cfg.callback_path,
         timeout=cfg.timeout,
+        host=cfg.redirect_host,
     )
 
     redirect_uri = AnyUrl(loopback.redirect_uri)

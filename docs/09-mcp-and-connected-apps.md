@@ -1,4 +1,4 @@
-# 13. MCP Transports, OAuth 2.1 & Multi-Tenant Connected Apps
+# MCP Transports, OAuth 2.1 & Multi-Tenant Connected Apps
 
 LiteLLM ADK provides full support for external **Model Context Protocol (MCP)** integrations across two deployment models:
 
@@ -256,7 +256,61 @@ All multi-tenant storage backends live in [`src/litellm_adk/tools/mcp_store.py`]
 - **`FileTokenStorage` vs. `InMemoryTokenStorage` vs. Encrypted DB/Redis:**
   - Use `FileTokenStorage` only for **single-user local CLI scripts** (`~/.litellm_adk/mcp_oauth/`).
   - Use `InMemoryTokenStorage` only for **tests or ephemeral scripts**.
-  - Always use `SQLAlchemyConnectionBackend` or `RedisConnectionBackend` with `TokenEncryptor` for **multi-tenant production apps**.
+  - Always use `SQLAlchemyConnectionBackend`, `RedisConnectionBackend`, or `EncryptedConnectionBackend` for **multi-tenant production apps**.
+
+### Custom Storage & Pluggable Encryptor (`CustomConnectionStore` & `EncryptorProtocol`)
+
+To store user credentials in an external database or service (MongoDB, DynamoDB, Firestore, Prisma/ORM, REST API) without duplicating Fernet encryption or `key_id` rotation, subclass [`CustomConnectionStore`](file:///d:/KiBO/litellm-adk/src/litellm_adk/tools/mcp_store.py) (4 async CRUD methods handling opaque `EncryptedConnectionEnvelope` strings) and wrap it in [`EncryptedConnectionBackend`](file:///d:/KiBO/litellm-adk/src/litellm_adk/tools/mcp_store.py):
+
+```python
+from litellm_adk import (
+    ConnectedAppsManager,
+    CustomConnectionStore,
+    EncryptedConnectionBackend,
+    EncryptedConnectionEnvelope,
+    TokenEncryptor,
+)
+
+class MongoConnectionStore(CustomConnectionStore):
+    def __init__(self, collection):
+        self.col = collection
+
+    async def get_connection_envelope(self, tenant_id: str, user_id: str, app_id: str):
+        doc = await self.col.find_one({"tenant_id": tenant_id, "user_id": user_id, "app_id": app_id})
+        return EncryptedConnectionEnvelope.model_validate(doc) if doc else None
+
+    async def put_connection_envelope(self, envelope: EncryptedConnectionEnvelope) -> None:
+        await self.col.replace_one(
+            {"tenant_id": envelope.tenant_id, "user_id": envelope.user_id, "app_id": envelope.app_id},
+            envelope.model_dump(mode="json"),
+            upsert=True,
+        )
+
+    async def list_connection_envelopes(self, tenant_id: str, user_id: str):
+        docs = await self.col.find({"tenant_id": tenant_id, "user_id": user_id}).to_list(length=100)
+        return [EncryptedConnectionEnvelope.model_validate(d) for d in docs]
+
+    async def delete_connection_envelope(self, tenant_id: str, user_id: str, app_id: str) -> None:
+        await self.col.delete_one({"tenant_id": tenant_id, "user_id": user_id, "app_id": app_id})
+
+backend = EncryptedConnectionBackend(
+    store=MongoConnectionStore(collection),
+    encryptor=TokenEncryptor(),          # Or any custom KMS/Vault EncryptorProtocol
+    # state_backend=redis_backend,       # Optional: share OAuth states & locks across workers
+)
+```
+
+- **Never touches plaintext:** `CustomConnectionStore` only receives ciphertext in `envelope.encrypted_payload` alongside `key_id`.
+- **AES-256-GCM AEAD & Cross-Algorithm Rotation (`AESGCMEncryptor`):** Use `AESGCMEncryptor` (256-bit key via `AESGCMEncryptor.generate_key()`, per-write 96-bit CSPRNG nonces, and `key_id` AAD binding) instead of Fernet `TokenEncryptor`, or pass `previous_keys={"v1": TokenEncryptor(old_fernet_key)}` to migrate existing Fernet records seamlessly to AES-GCM.
+- **Optional KMS/Vault encryption:** Implement `EncryptorProtocol` (`key_id`, `encrypt_dict()`, `decrypt_dict()`) to replace Fernet/AES-GCM in `EncryptedConnectionBackend`, `SQLAlchemyConnectionBackend`, `RedisConnectionBackend`, or `MemoryConnectionBackend`.
+- **Multi-worker OAuth state & locks:** Either override `save_state_envelope` / `consume_state_envelope` / `acquire_refresh_lock` on your store, or pass `state_backend=RedisConnectionBackend(...)`.
+
+### Custom Upstream Authorization (`auth_factory`, API Keys & Bearer Tokens)
+
+`ConnectedAppSpec` supports `auth_type="oauth2" | "bearer" | "api_key" | "custom"` as well as a custom `auth_factory(app, storage) -> httpx.Auth` hook (or a global `auth_factory` default on `ConnectedAppsManager`):
+
+- **Per-User API Keys / Bearer Tokens:** Call `await manager.connect_with_credentials(user_id=..., app_id=..., access_token=...)` (or `POST /api/v1/connections/{app_id}/credentials`). `UserScopedCredentialAuth` injects `Authorization: Bearer <token>` or `<auth_header_name>: <auth_scheme> <token>` (e.g. `X-API-Key`) and marks the connection `"expired"` on `401`.
+- **Custom Upstream Auth (`auth_factory`):** Return any sync or async `httpx.Auth` instance reading from `storage.get_tokens()` / `storage.get_credentials()` for custom headers, HMAC signing, OAuth 1.0a, or bespoke token exchange.
 
 ---
 
@@ -281,7 +335,7 @@ When `connected_apps` is passed to `Agent` (or `AgentConfig`):
 
 ## 7. FastAPI Server Setup & `curl` Walkthrough
 
-[`src/litellm_adk/tools/connected_apps_router.py`](file:///d:/KiBO/litellm-adk/src/litellm_adk/tools/connected_apps_router.py) provides `create_connections_router(manager, get_identity=...)` (also exported at top-level `litellm_adk.create_connections_router`). Install the optional extra with `pip install "litellm-adk[fastapi]"` and replace the default header dependency with your JWT or session-cookie verifier in production.
+[`src/litellm_adk/tools/connected_apps_router.py`](file:///d:/KiBO/litellm-adk/src/litellm_adk/tools/connected_apps_router.py) provides `mount_connected_apps(app, manager, prefix="/api/v1", allow_public_callback=False)` and `create_connections_router(manager, get_identity=..., allow_public_callback=False)` (both exported at top-level `litellm_adk`). `mount_connected_apps(...)` attaches `/api/v1/connections/...` and automatically mounts any non-standard `ConnectedAppSpec.redirect_uri` paths (such as `/oauth/callback` for providers with fixed redirect allowlists). For single-user `Agent(mcp_servers=[...])` scripts requiring `http://localhost:<port>/oauth/callback`, set `oauth_redirect_host="localhost"` on `MCPServerConfig` / `MCPOAuthConfig`. Install the optional extra with `pip install "litellm-adk[fastapi]"` and replace the default header dependency with your JWT or session-cookie verifier in production (`allow_public_callback=True` is intended only for local `curl` + browser redirect testing where the browser does not send `X-User-Id` headers).
 
 See [`examples/connected_apps_server.py`](file:///d:/KiBO/litellm-adk/examples/connected_apps_server.py) for a complete FastAPI app with INDmoney:
 

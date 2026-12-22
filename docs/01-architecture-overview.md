@@ -1,6 +1,6 @@
 # Architecture Overview
 
-The **LiteLLM ADK** (Agent Development Kit) is an enterprise-grade agentic operating framework built on top of [LiteLLM](https://github.com/BerriAI/litellm). It decouples autonomous agent reasoning, dynamic tool creation, and graph workflow orchestration from proprietary vendor APIs, providing unified abstractions for building multi-turn, multi-agent AI systems.
+The **LiteLLM ADK** (Agent Development Kit) is an enterprise-grade agent framework built on top of [LiteLLM](https://github.com/BerriAI/litellm). It separates autonomous agent reasoning, dynamic tool sandboxing, multi-tenant MCP integrations, and session memory from proprietary vendor APIs.
 
 ---
 
@@ -8,67 +8,39 @@ The **LiteLLM ADK** (Agent Development Kit) is an enterprise-grade agentic opera
 
 ```mermaid
 graph TB
-    subgraph ClientLayer ["Client & Interface Layer"]
-        WebUI["Web Canvas Studio (React + React Flow)"]
-        CLI["ADK CLI Tool"]
-        APIClient["REST / WebSocket Clients"]
-    end
-
-    subgraph ControlPlane ["Control Plane (FastAPI Server)"]
-        Server["FastAPI Application"]
-        ManagerRoutes["Master Agent & Synthesis Routes (/api/v1/manager)"]
-        WorkflowRoutes["Workflow Orchestration Routes (/api/v1/workflows)"]
-        ExecutionRoutes["Execution & Streaming Routes (/api/v1/executions)"]
-    end
-
-    subgraph OrchestrationLayer ["Execution & Graph Runtime"]
-        MasterAgent["MasterAgentManager (Prompt-to-Agent Studio)"]
-        Engine["WorkflowEngine (DAG Scheduler)"]
-        StateTracker["ExecutionState & Record Tracker"]
-        StreamManager["WebSocket Event Bus"]
-    end
-
-    subgraph ExecutionNodes ["Workflow Node Pipeline"]
-        TriggerNode["Trigger Nodes (Manual / Webhook)"]
-        AgentNode["AI Agent Nodes"]
-        DynamicToolNode["Dynamic Tool Nodes"]
-        LogicNodes["Logic Nodes (Transform / Condition)"]
-        HumanNode["Human-in-the-Loop Node"]
-        OutputNode["Result Output Node"]
+    subgraph ClientLayer ["Application & Client Layer"]
+        PythonSDK["Python SDK (Agent / Supervisor)"]
+        FastAPIApp["Optional FastAPI Routes (Connected Apps OAuth + /chat)"]
     end
 
     subgraph AgentRuntime ["Agent Runtime Core"]
         AgentCore["Agent Instance (Orchestrator)"]
-        AgentLoop["AgentLoop (Reasoning Turns)"]
+        AgentLoop["AgentLoop (Observe -> Decide -> Act)"]
         ContextMgr["ContextManager (Payload Assembly & Compaction)"]
-        ToolExec["ToolExecutor & ToolRegistry"]
-        ApprovalMgr["ApprovalManager"]
+        ToolExec["ToolExecutor & Run-Scoped ToolRegistry"]
+        ConnectedApps["ConnectedAppsManager (OAuth 2.1, API Keys, Custom Auth)"]
+        ApprovalMgr["ApprovalManager (Human-in-the-Loop)"]
         Sandbox["SafeCodeSandbox (AST Security Validator)"]
     end
 
     subgraph FoundationLayer ["Foundation & Infrastructure"]
-        MemoryLayer["Cognitive Memory & Vector Store (Conversation, Profile, Episodic, RAG)"]
-        LiteLLMRouter["LiteLLM Universal Router"]
+        MemoryLayer["Memory & Vector Store (Conversation, Working, RAG)"]
+        TokenStores["Encrypted Token Stores (TokenEncryptor, AESGCMEncryptor, CustomConnectionStore)"]
+        LiteLLMRouter["LiteLLM Model Gateway"]
         ModelProviders["100+ Model Providers (OpenAI, Anthropic, Ollama, Cohere, Bedrock)"]
     end
 
-    WebUI <--> Server
-    CLI <--> Server
-    APIClient <--> Server
+    PythonSDK --> AgentCore
+    FastAPIApp --> ConnectedApps
+    FastAPIApp --> AgentCore
 
-    Server --> ManagerRoutes & WorkflowRoutes & ExecutionRoutes
-    ManagerRoutes --> MasterAgent
-    WorkflowRoutes --> Engine
-    ExecutionRoutes --> StateTracker & StreamManager
-
-    Engine --> TriggerNode & DynamicToolNode & LogicNodes & AgentNode & HumanNode & OutputNode
-    AgentNode --> AgentCore
-    AgentCore <--> MemoryLayer
     AgentCore --> AgentLoop
+    AgentCore <--> MemoryLayer
+    AgentCore --> ConnectedApps
+    ConnectedApps <--> TokenStores
     AgentLoop --> ContextMgr
     ContextMgr --> LiteLLMRouter
     AgentLoop --> ToolExec & ApprovalMgr
-    DynamicToolNode --> Sandbox
     ToolExec --> Sandbox
     LiteLLMRouter --> ModelProviders
 ```
@@ -77,18 +49,17 @@ graph TB
 
 ## 2. Core Architectural Principles
 
-### 1. Vendor Agnostic Abstraction
-All LLM communication flows through the `LiteLLMModel` interface. Whether running local open-weights models through Ollama/vLLM, or enterprise frontier models via OpenAI, Anthropic, Cohere, or AWS Bedrock, agent definitions remain 100% identical.
+### 1. Vendor-Agnostic Model Abstraction
+All LLM calls flow through the `LiteLLMModel` gateway. Whether running local open-weights models through Ollama/vLLM or frontier models via OpenAI, Anthropic, Cohere, or AWS Bedrock, agent definitions remain identical.
 
-### 2. Separation of Declarative Spec vs Runtime Instance
-- **Declarative Specs**: Workflows and Agents are serializable JSON structures (`WorkflowDefinition`, `WorkflowNode`, `AgentConfig`, `DynamicToolSpec`). They can be stored in SQLite, exported to JSON, or visually manipulated on the React canvas.
-- **Runtime Instances**: During execution, specifications compile into executable actors (`WorkflowEngine`, `Agent`, `Tool`), maintaining full state isolation and non-blocking asynchronous execution.
+### 2. Run-Scoped Tool & Tenant Isolation
+Shared `Agent` instances hold no user credentials. For multi-tenant applications using `ConnectedAppsManager`, `Agent._prepare_run_tools()` constructs an isolated per-run `ToolRegistry` and `ToolExecutor` containing only tools connected by the active `(tenant_id, user_id)`, backed by encrypted token/credential storage (`TokenEncryptor`, `AESGCMEncryptor`, or custom `EncryptorProtocol` + `CustomConnectionStore`).
 
 ### 3. Strict AST Security Sandboxing for Dynamic Tools
-User-prompted or LLM-generated code cannot execute directly in the host process without validation. The `ASTSecurityValidator` inspects the Abstract Syntax Tree for prohibited modules (`os`, `sys`, `subprocess`, `socket`) and restricted primitives (`eval`, `exec`, dunder introspection). Code only executes within the restricted `SafeCodeSandbox`.
+User-prompted or LLM-generated Python code cannot run directly in the host process without inspection. `ASTSecurityValidator` validates AST nodes against prohibited modules (`os`, `sys`, `subprocess`, `socket`) and primitives (`eval`, `exec`, dunder introspection) before execution inside `SafeCodeSandbox`.
 
 ### 4. Non-Blocking Human-in-the-Loop Intercepts
-When an agent or tool requires authorization (e.g. database mutations, payments, external emails), the runtime transitions to `WAITING_FOR_HUMAN`. Execution state is persisted in SQLite, allowing human operators to review, approve, reject, or provide feedback before the workflow resumes.
+Tools flagged with `requires_approval=True` pause execution and surface pending approval requests to `ApprovalManager` / `HumanInTheLoop` handlers before sensitive operations run.
 
 ---
 
@@ -97,39 +68,25 @@ When an agent or tool requires authorization (e.g. database mutations, payments,
 ```mermaid
 sequenceDiagram
     autonumber
-    participant UI as Canvas Studio / Client
-    participant API as FastAPI Control Plane
-    participant Engine as WorkflowEngine
-    participant Agent as AgentNode & AgentLoop
-    participant Sandbox as SafeCodeSandbox
-    participant LLM as LiteLLM Router / Model Provider
+    participant Caller as Application / FastAPI Handler
+    participant Agent as Agent & AgentLoop
+    participant Context as ContextManager
+    participant Apps as ConnectedAppsManager
+    participant LLM as LiteLLM Gateway
 
-    UI->>API: POST /api/v1/workflows/{id}/execute
-    API->>Engine: execute(workflow, trigger_data)
-    Engine->>UI: Broadcast event: workflow.started
-    
-    rect rgb(30, 41, 59)
-        note over Engine,Agent: Topological Batch Execution
-        Engine->>Engine: Execute Manual Trigger -> Emits payload
-        Engine->>Sandbox: Execute DynamicToolNode -> Validates & registers tool
-        Engine->>Agent: Execute AgentNode with inputs & tool socket
-    end
-
-    Agent->>LLM: ainvoke(prompt, tools)
+    Caller->>Agent: ainvoke(prompt, session=Session(user_id=...))
+    Agent->>Apps: Resolve per-user connected MCP tools
+    Apps-->>Agent: Run-scoped ToolRegistry + ToolExecutor
+    Agent->>Context: assemble_messages(history, retrieved_docs)
+    Context-->>Agent: Compacted message payload
+    Agent->>LLM: acompletion(messages, tool_defs)
     alt LLM requests tool call
-        LLM-->>Agent: tool_calls: [generate_greeting(user_name='Alice')]
-        Agent->>Sandbox: SafeCodeSandbox.execute(code, arguments)
-        Sandbox-->>Agent: Result: {'status': 'success', 'message': '...'}
-        Agent->>LLM: Send tool result back to model
-        LLM-->>Agent: Final response text
-    else Offline or test run fallback
-        Agent->>Sandbox: Execute attached tool with rendered trigger inputs
-        Sandbox-->>Agent: Simulated tool response
+        LLM-->>Agent: tool_calls
+        Agent->>Agent: Check ApprovalManager + execute tool
+        Agent->>LLM: Send tool result
+        LLM-->>Agent: Final response
     end
-
-    Agent-->>Engine: NodeResult(COMPLETED, output)
-    Engine->>UI: Broadcast event: node.completed
-    Engine->>UI: Broadcast event: workflow.completed
+    Agent-->>Caller: AgentResult (text, tool_calls, usage)
 ```
 
 ---
@@ -138,12 +95,9 @@ sequenceDiagram
 
 | Subsystem | Package Path | Primary Responsibilities |
 |---|---|---|
-| **Agent Engine** | `src/litellm_adk/agent/` | Multi-turn reasoning loop, lifecycle management, tool call orchestration, and execution configurations. |
-| **Tools & Dynamic Tooling** | `src/litellm_adk/tools/` | Tool abstractions, AST security validation, restricted sandbox execution, OpenAPI schema generation, and MCP protocols. |
-| **Master Agent & Studio** | `src/litellm_adk/agent/manager.py` | Prompt-to-Agent autonomous compiler, domain tool inference, and canvas graph wiring. |
-| **Workflow Runtime** | `src/litellm_adk/workflow/` | DAG topological sort, concurrent node scheduling, expression evaluation, and event bus broadcasting. |
-| **Memory & Storage** | `src/litellm_adk/memory/`, `src/litellm_adk/vector/` | Conversation history, dual-tier long-term cognitive memory (deterministic profile + episodic vector store), and RAG vector search. |
-| **Context Management** | `src/litellm_adk/context/` | Token budget enforcement, message payload assembly, memory placement (`system_prompt` vs `user_turn`), and sliding-window compaction. |
+| **Agent Engine** | `src/litellm_adk/agent/` | Multi-turn reasoning loop, declarative configs, tool call orchestration, and structured output self-repair. |
+| **Tools, MCP & Connected Apps** | `src/litellm_adk/tools/` | `@tool` decorators, AST security validation, `SafeCodeSandbox`, `stdio`/`sse`/`http` MCP clients, OAuth 2.1, `auth_factory`, and encrypted multi-tenant stores (`TokenEncryptor`, `AESGCMEncryptor`, `CustomConnectionStore`). |
+| **Memory & Storage** | `src/litellm_adk/memory/`, `src/litellm_adk/vector/` | Session-isolated conversation history backends (`InMemoryMemory`, `FileMemory`, `SQLAlchemyMemory`, `MongoDBMemory`), `WorkingMemory`, and RAG vector search. |
+| **Context Management** | `src/litellm_adk/context/` | Token budget enforcement, message payload assembly, ephemeral RAG placement (`user_turn` vs `system_prompt`), and sliding-window/summarization compaction. |
 | **Safety & Approvals** | `src/litellm_adk/approval/`, `src/litellm_adk/human/` | Human-in-the-loop decision gating, pending approval storage, and resumption handlers. |
 | **Multi-Agent** | `src/litellm_adk/multiagent/` | Hierarchical supervisor networks, agent teams, and bidirectional delegation handoffs. |
-| **Server & Control Plane** | `src/litellm_adk/server/` | REST API routes, WebSocket live streaming, SQLite persistence, and static UI delivery. |

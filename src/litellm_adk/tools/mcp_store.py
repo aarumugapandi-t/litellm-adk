@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import abc
 import asyncio
+import base64
 import json
 import logging
 import os
 import time
 import uuid
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Tuple, Union
+from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Protocol, Tuple, Union, runtime_checkable
 
 from pydantic import BaseModel, Field
 
@@ -29,6 +30,21 @@ def _require_identity(tenant_id: Optional[str], user_id: Optional[str], app_id: 
     if app_id is not None and (not app_id or not str(app_id).strip()):
         raise ValueError("app_id must be a non-empty string.")
     return norm_tenant, str(user_id).strip()
+
+
+@runtime_checkable
+class EncryptorProtocol(Protocol):
+    """Protocol for symmetric or KMS/Vault-backed payload encryption providers."""
+
+    key_id: str
+
+    def encrypt_dict(self, payload: Dict[str, Any]) -> str:
+        """Serializes and encrypts a dictionary payload into ciphertext."""
+        ...
+
+    def decrypt_dict(self, ciphertext: str, key_id: Optional[str] = None) -> Dict[str, Any]:
+        """Decrypts ciphertext (optionally keyed by `key_id`) back into a dictionary."""
+        ...
 
 
 class TokenEncryptor:
@@ -102,6 +118,109 @@ class TokenEncryptor:
         return f"TokenEncryptor(key_id={self.key_id!r})"
 
 
+class AESGCMEncryptor:
+    """Authenticated AES-256-GCM AEAD encryptor implementing EncryptorProtocol with key rotation."""
+
+    _PREFIX = "gcm1:"
+
+    def __init__(
+        self,
+        key: Optional[Union[str, bytes]] = None,
+        key_id: str = "gcm-v1",
+        previous_keys: Optional[Dict[str, Union[str, bytes, EncryptorProtocol]]] = None,
+    ) -> None:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        resolved_key = key or os.getenv("ADK_TOKEN_ENCRYPTION_KEY")
+        if not resolved_key:
+            raise ValueError(
+                "An encryption key is required for AESGCMEncryptor. "
+                "Pass `key` or set ADK_TOKEN_ENCRYPTION_KEY "
+                "(generate one with AESGCMEncryptor.generate_key())."
+            )
+
+        self.key_id = key_id
+        self._primary = AESGCM(self._decode_key(resolved_key))
+        self._by_key_id: Dict[str, Any] = {key_id: self._primary}
+        self._fallback_order: List[Tuple[str, Any]] = [(key_id, self._primary)]
+
+        if previous_keys:
+            for prev_id, prev_val in previous_keys.items():
+                handler = prev_val if isinstance(prev_val, EncryptorProtocol) else AESGCM(self._decode_key(prev_val))
+                self._by_key_id[prev_id] = handler
+                self._fallback_order.append((prev_id, handler))
+
+    @staticmethod
+    def _decode_key(raw_key: Union[str, bytes]) -> bytes:
+        if isinstance(raw_key, bytes) and len(raw_key) in (16, 24, 32):
+            return raw_key
+        key_str = raw_key.decode("ascii") if isinstance(raw_key, bytes) else str(raw_key).strip()
+        try:
+            decoded = base64.urlsafe_b64decode(key_str.encode("ascii"))
+        except Exception as exc:
+            raise ValueError("Invalid base64 encoding for AES-GCM encryption key.") from exc
+        if len(decoded) not in (16, 24, 32):
+            raise ValueError(f"AES-GCM key must decode to 16, 24, or 32 bytes (got {len(decoded)}).")
+        return decoded
+
+    @staticmethod
+    def generate_key(bit_length: int = 256) -> str:
+        """Generates a URL-safe base64-encoded AES-GCM key (256-bit by default)."""
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        return base64.urlsafe_b64encode(AESGCM.generate_key(bit_length=bit_length)).decode("ascii")
+
+    def encrypt_dict(self, payload: Dict[str, Any]) -> str:
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        nonce = os.urandom(12)
+        aad = self.key_id.encode("utf-8")
+        ct = self._primary.encrypt(nonce, raw, aad)
+        return self._PREFIX + base64.urlsafe_b64encode(nonce + ct).decode("ascii")
+
+    def _decrypt_with_aesgcm(self, aesgcm: Any, ciphertext: str, key_id: str) -> Dict[str, Any]:
+        if not ciphertext.startswith(self._PREFIX):
+            raise ValueError("Ciphertext is not a valid AES-GCM ('gcm1:') envelope.")
+        blob = base64.urlsafe_b64decode(ciphertext[len(self._PREFIX) :].encode("ascii"))
+        if len(blob) < 28:
+            raise ValueError("AES-GCM ciphertext payload is truncated.")
+        nonce, ct = blob[:12], blob[12:]
+        raw = aesgcm.decrypt(nonce, ct, key_id.encode("utf-8"))
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Decrypted token payload is not a JSON object.")
+        return data
+
+    def decrypt_dict(self, ciphertext: str, key_id: Optional[str] = None) -> Dict[str, Any]:
+        from cryptography.exceptions import InvalidTag
+
+        if key_id is not None:
+            handler = self._by_key_id.get(key_id)
+            if handler is None:
+                raise ValueError(
+                    f"Failed to decrypt stored MCP OAuth payload (key_id={key_id!r}): unknown key_id."
+                )
+            candidates = [(key_id, handler)]
+        else:
+            candidates = self._fallback_order
+        last_exc: Optional[Exception] = None
+        for cand_id, handler in candidates:
+            try:
+                if isinstance(handler, EncryptorProtocol):
+                    return handler.decrypt_dict(ciphertext, key_id=cand_id)
+                return self._decrypt_with_aesgcm(handler, ciphertext, cand_id)
+            except (InvalidTag, ValueError, TypeError) as exc:
+                last_exc = exc
+                continue
+
+        raise ValueError(
+            f"Failed to decrypt stored MCP OAuth payload (key_id={key_id!r}): "
+            "ADK_TOKEN_ENCRYPTION_KEY does not match the key used when this record was written."
+        ) from last_exc
+
+    def __repr__(self) -> str:
+        return f"AESGCMEncryptor(key_id={self.key_id!r})"
+
+
 class StoredConnectionRecord(BaseModel):
     """Public metadata for a user's external app connection (contains no secrets)."""
 
@@ -113,6 +232,43 @@ class StoredConnectionRecord(BaseModel):
     connected_at: Optional[float] = None
     expires_at: Optional[float] = None
     updated_at: float = Field(default_factory=time.time)
+
+
+class EncryptedConnectionEnvelope(BaseModel):
+    """Encrypted persistence envelope passed to CustomConnectionStore (contains no plaintext secrets)."""
+
+    tenant_id: str
+    user_id: str
+    app_id: str
+    status: ConnectionStatus = "disconnected"
+    encrypted_payload: str
+    key_id: str = "v1"
+    scopes: Optional[str] = None
+    connected_at: Optional[float] = None
+    expires_at: Optional[float] = None
+    updated_at: float = Field(default_factory=time.time)
+
+    def to_record(self) -> StoredConnectionRecord:
+        """Converts envelope metadata to StoredConnectionRecord without decrypting payload."""
+        return StoredConnectionRecord(
+            tenant_id=self.tenant_id,
+            user_id=self.user_id,
+            app_id=self.app_id,
+            status=self.status,
+            scopes=self.scopes,
+            connected_at=self.connected_at,
+            expires_at=self.expires_at,
+            updated_at=self.updated_at,
+        )
+
+
+class EncryptedOAuthStateEnvelope(BaseModel):
+    """Encrypted short-lived OAuth PKCE state envelope for CustomConnectionStore."""
+
+    state: str
+    encrypted_payload: str
+    key_id: str = "v1"
+    expires_at: float
 
 
 class OAuthPendingState(BaseModel):
@@ -226,6 +382,34 @@ class ScopedUserTokenStorage:
         existing["updated_at"] = time.time()
         if status != "connected":
             existing.pop("tokens", None)
+            existing.pop("credentials", None)
+        await self._backend._write_secret_payload(self.tenant_id, self.user_id, self.app_id, existing)
+
+    async def get_credentials(self) -> Dict[str, Any]:
+        """Returns custom encrypted per-user credentials when the app is connected."""
+        payload = await self._backend._read_secret_payload(self.tenant_id, self.user_id, self.app_id)
+        if not payload or payload.get("status") != "connected":
+            return {}
+        return dict(payload.get("credentials") or {})
+
+    async def set_credentials(
+        self,
+        credentials: Dict[str, Any],
+        *,
+        status: ConnectionStatus = "connected",
+        scopes: Optional[str] = None,
+        expires_in: Optional[float] = None,
+    ) -> None:
+        """Encrypts and persists arbitrary per-user credentials (API keys, custom tokens, signing keys)."""
+        now = time.time()
+        existing = await self._backend._read_secret_payload(self.tenant_id, self.user_id, self.app_id) or {}
+        existing["credentials"] = dict(credentials)
+        existing["status"] = status
+        existing.setdefault("connected_at", now)
+        existing["expires_at"] = (now + float(expires_in)) if expires_in is not None else None
+        existing["updated_at"] = now
+        if scopes is not None:
+            existing["scopes"] = scopes
         await self._backend._write_secret_payload(self.tenant_id, self.user_id, self.app_id, existing)
 
     async def get_metadata(self) -> Dict[str, Any]:
@@ -288,6 +472,20 @@ class ConnectionBackend(abc.ABC):
     ) -> None:
         raise NotImplementedError
 
+    async def read_secret_payload(self, tenant_id: str, user_id: str, app_id: str) -> Optional[Dict[str, Any]]:
+        """Public alias to read and decrypt the stored secret payload for a user/app."""
+        return await self._read_secret_payload(tenant_id, user_id, app_id)
+
+    async def write_secret_payload(
+        self,
+        tenant_id: str,
+        user_id: str,
+        app_id: str,
+        payload: Dict[str, Any],
+    ) -> None:
+        """Public alias to encrypt and persist the secret payload for a user/app."""
+        await self._write_secret_payload(tenant_id, user_id, app_id, payload)
+
     @abc.abstractmethod
     async def get_connection_record(
         self,
@@ -341,7 +539,7 @@ class ConnectionBackend(abc.ABC):
 class MemoryConnectionBackend(ConnectionBackend):
     """In-memory multi-tenant backend (with optional Fernet encryption) for tests and local dev."""
 
-    def __init__(self, encryptor: Optional[TokenEncryptor] = None) -> None:
+    def __init__(self, encryptor: Optional[EncryptorProtocol] = None) -> None:
         self._encryptor = encryptor
         self._connections: Dict[Tuple[str, str, str], str] = {}
         self._states: Dict[str, str] = {}
@@ -467,7 +665,7 @@ class SQLAlchemyConnectionBackend(ConnectionBackend):
     def __init__(
         self,
         database_url: str,
-        encryptor: TokenEncryptor,
+        encryptor: EncryptorProtocol,
         echo: bool = False,
     ) -> None:
         from sqlalchemy import Column, Float, String, Text, delete, select
@@ -716,7 +914,7 @@ class RedisConnectionBackend(ConnectionBackend):
     def __init__(
         self,
         redis_client_or_url: Union[str, Any],
-        encryptor: TokenEncryptor,
+        encryptor: EncryptorProtocol,
         key_prefix: str = "adk:mcp",
         connection_ttl_seconds: Optional[int] = None,
     ) -> None:
@@ -875,3 +1073,226 @@ class RedisConnectionBackend(ConnectionBackend):
     async def close(self) -> None:
         if self._owns_client and hasattr(self._redis, "aclose"):
             await self._redis.aclose()
+
+
+class CustomConnectionStore(abc.ABC):
+    """Public storage contract for plugging any custom database or API into ConnectedAppsManager.
+
+    Implementations store and retrieve opaque `EncryptedConnectionEnvelope` records—plaintext
+    OAuth tokens and secrets are encrypted beforehand by `EncryptedConnectionBackend`.
+    """
+
+    @abc.abstractmethod
+    async def get_connection_envelope(
+        self,
+        tenant_id: str,
+        user_id: str,
+        app_id: str,
+    ) -> Optional[EncryptedConnectionEnvelope]:
+        """Returns the stored encrypted envelope for `(tenant_id, user_id, app_id)`, or None."""
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    async def put_connection_envelope(self, envelope: EncryptedConnectionEnvelope) -> None:
+        """Upserts an encrypted connection envelope keyed by `(tenant_id, user_id, app_id)`."""
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    async def list_connection_envelopes(
+        self,
+        tenant_id: str,
+        user_id: str,
+    ) -> List[EncryptedConnectionEnvelope]:
+        """Lists all stored encrypted envelopes for `(tenant_id, user_id)`."""
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    async def delete_connection_envelope(
+        self,
+        tenant_id: str,
+        user_id: str,
+        app_id: str,
+    ) -> None:
+        """Deletes the connection envelope for `(tenant_id, user_id, app_id)` if present."""
+        raise NotImplementedError
+
+    async def save_state_envelope(self, envelope: EncryptedOAuthStateEnvelope) -> None:
+        """Optional hook to persist short-lived encrypted OAuth PKCE state in the custom store."""
+        raise NotImplementedError
+
+    async def consume_state_envelope(self, state: str) -> Optional[EncryptedOAuthStateEnvelope]:
+        """Optional hook to atomically fetch and delete an encrypted OAuth PKCE state envelope."""
+        raise NotImplementedError
+
+    @asynccontextmanager
+    async def acquire_refresh_lock(
+        self,
+        tenant_id: str,
+        user_id: str,
+        app_id: str,
+        timeout_seconds: float = 15.0,
+    ) -> AsyncIterator[None]:
+        """Optional hook to provide a distributed lock for token refresh."""
+        del tenant_id, user_id, app_id, timeout_seconds
+        yield
+
+    async def close(self) -> None:
+        """Optional cleanup hook called when ConnectedAppsManager closes."""
+        return None
+
+
+class EncryptedConnectionBackend(ConnectionBackend):
+    """Wraps a CustomConnectionStore with automatic encryption, key rotation, OAuth state, and locking."""
+
+    def __init__(
+        self,
+        store: CustomConnectionStore,
+        encryptor: Optional[EncryptorProtocol] = None,
+        *,
+        state_backend: Optional[ConnectionBackend] = None,
+    ) -> None:
+        has_save_state = type(store).save_state_envelope is not CustomConnectionStore.save_state_envelope
+        has_consume_state = type(store).consume_state_envelope is not CustomConnectionStore.consume_state_envelope
+        if has_save_state != has_consume_state:
+            raise TypeError(
+                "CustomConnectionStore must override both save_state_envelope and consume_state_envelope together."
+            )
+
+        self._store = store
+        self._encryptor: EncryptorProtocol = encryptor if encryptor is not None else TokenEncryptor()
+        self._state_backend = state_backend
+        self._store_handles_states = has_save_state and has_consume_state
+        self._store_handles_locks = type(store).acquire_refresh_lock is not CustomConnectionStore.acquire_refresh_lock
+        self._states: Dict[str, EncryptedOAuthStateEnvelope] = {}
+        self._state_lock = asyncio.Lock()
+        self._local_locks: Dict[Tuple[str, str, str], asyncio.Lock] = {}
+
+    def _get_local_lock(self, key: Tuple[str, str, str]) -> asyncio.Lock:
+        lock = self._local_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._local_locks[key] = lock
+        return lock
+
+    async def _read_secret_payload(self, tenant_id: str, user_id: str, app_id: str) -> Optional[Dict[str, Any]]:
+        envelope = await self._store.get_connection_envelope(tenant_id, user_id, app_id)
+        if envelope is None:
+            return None
+        return self._encryptor.decrypt_dict(envelope.encrypted_payload, key_id=envelope.key_id)
+
+    async def _write_secret_payload(
+        self,
+        tenant_id: str,
+        user_id: str,
+        app_id: str,
+        payload: Dict[str, Any],
+    ) -> None:
+        ciphertext = self._encryptor.encrypt_dict(payload)
+        envelope = EncryptedConnectionEnvelope(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            app_id=app_id,
+            status=payload.get("status", "disconnected"),
+            encrypted_payload=ciphertext,
+            key_id=self._encryptor.key_id,
+            scopes=payload.get("scopes"),
+            connected_at=payload.get("connected_at"),
+            expires_at=payload.get("expires_at"),
+            updated_at=float(payload.get("updated_at") or time.time()),
+        )
+        await self._store.put_connection_envelope(envelope)
+
+    async def get_connection_record(
+        self,
+        tenant_id: Optional[str],
+        user_id: Optional[str],
+        app_id: str,
+    ) -> Optional[StoredConnectionRecord]:
+        norm_tenant, norm_user = _require_identity(tenant_id, user_id, app_id)
+        envelope = await self._store.get_connection_envelope(norm_tenant, norm_user, app_id)
+        return envelope.to_record() if envelope is not None else None
+
+    async def list_user_records(
+        self,
+        tenant_id: Optional[str],
+        user_id: Optional[str],
+    ) -> List[StoredConnectionRecord]:
+        norm_tenant, norm_user = _require_identity(tenant_id, user_id)
+        envelopes = await self._store.list_connection_envelopes(norm_tenant, norm_user)
+        return [env.to_record() for env in envelopes]
+
+    async def delete_connection(
+        self,
+        tenant_id: Optional[str],
+        user_id: Optional[str],
+        app_id: str,
+    ) -> None:
+        norm_tenant, norm_user = _require_identity(tenant_id, user_id, app_id)
+        await self._store.delete_connection_envelope(norm_tenant, norm_user, app_id)
+
+    async def save_oauth_state(self, pending: OAuthPendingState) -> None:
+        if self._state_backend is not None:
+            await self._state_backend.save_oauth_state(pending)
+            return
+
+        envelope = EncryptedOAuthStateEnvelope(
+            state=pending.state,
+            encrypted_payload=self._encryptor.encrypt_dict(pending.model_dump(mode="json")),
+            key_id=self._encryptor.key_id,
+            expires_at=pending.expires_at,
+        )
+        if self._store_handles_states:
+            await self._store.save_state_envelope(envelope)
+            return
+
+        now = time.time()
+        async with self._state_lock:
+            expired = [k for k, v in self._states.items() if v.expires_at < now]
+            for k in expired:
+                self._states.pop(k, None)
+            self._states[pending.state] = envelope
+
+    async def consume_oauth_state(self, state: str) -> Optional[OAuthPendingState]:
+        if self._state_backend is not None:
+            return await self._state_backend.consume_oauth_state(state)
+
+        if self._store_handles_states:
+            envelope = await self._store.consume_state_envelope(state)
+        else:
+            async with self._state_lock:
+                envelope = self._states.pop(state, None)
+
+        if envelope is None or envelope.expires_at < time.time():
+            return None
+        data = self._encryptor.decrypt_dict(envelope.encrypted_payload, key_id=envelope.key_id)
+        return OAuthPendingState.model_validate(data)
+
+    @asynccontextmanager
+    async def acquire_refresh_lock(
+        self,
+        tenant_id: str,
+        user_id: str,
+        app_id: str,
+        timeout_seconds: float = 15.0,
+    ) -> AsyncIterator[None]:
+        if self._state_backend is not None:
+            async with self._state_backend.acquire_refresh_lock(
+                tenant_id, user_id, app_id, timeout_seconds=timeout_seconds
+            ):
+                yield
+            return
+
+        if self._store_handles_locks:
+            async with self._store.acquire_refresh_lock(
+                tenant_id, user_id, app_id, timeout_seconds=timeout_seconds
+            ):
+                yield
+            return
+
+        async with self._get_local_lock((tenant_id, user_id, app_id)):
+            yield
+
+    async def close(self) -> None:
+        await self._store.close()
+        if self._state_backend is not None:
+            await self._state_backend.close()

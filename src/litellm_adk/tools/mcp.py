@@ -595,6 +595,7 @@ def _resolve_oauth_config(cfg: Dict[str, Any]) -> MCPOAuthConfig:
         "oauth_scopes": "scopes",
         "oauth_client_name": "client_name",
         "oauth_redirect_port": "redirect_port",
+        "oauth_redirect_host": "redirect_host",
         "oauth_callback_path": "callback_path",
         "oauth_token_storage": "token_storage",
         "oauth_storage_dir": "storage_dir",

@@ -12,11 +12,11 @@ Welcome to the official documentation for the **LiteLLM Agent Development Kit (A
 | [**2. Getting Started**](./02-getting-started.md) | Installation, environment setup, quick-start guide, and running your first agent. |
 | [**3. Agent Framework & Core Loop**](./03-agent-framework.md) | Core `Agent`, `AgentLoop`, multi-turn reasoning, lifecycle states, and declarative execution configuration. |
 | [**4. Tools & Dynamic Tooling**](./04-tools-and-dynamic-tooling.md) | Standard tools, `DynamicToolSpec`, AST security validator, safe code sandbox, MCP tools, and registry. |
-| [**8. Memory & Context Management**](./08-memory-context-management.md) | Multi-layer memory architecture, storage backends (SQLite, Mongo, Vector), and `ContextManager` sliding window compaction. |
-| [**9. Human-in-the-Loop & Approvals**](./09-human-in-the-loop-and-approvals.md) | Safety policies, `ApprovalManager`, sensitive tool intercepts, and asynchronous decision resolution. |
-| [**10. Multi-Agent Orchestration & Handoffs**](./10-multi-agent-orchestration.md) | `AgentTeam`, `Supervisor`, hierarchical agents, and dynamic tool handoff protocols. |
-| [**11. Middleware, Security & Caching**](./11-middleware-security-caching.md) | PII masking, semantic caching, token tracking, and AST security sandbox guardrails. |
-| [**13. MCP Transports, OAuth 2.1 & Connected Apps**](./13-mcp-and-connected-apps.md) | Streamable HTTP MCP, OAuth 2.1 PKCE, encrypted per-user token storage, and multi-tenant Connected Apps. |
+| [**5. Memory & Context Management**](./05-memory-context-management.md) | Session-isolated conversation memory backends, working memory, vector RAG, and `ContextManager` compaction. |
+| [**6. Human-in-the-Loop & Approvals**](./06-human-in-the-loop-and-approvals.md) | Safety policies, `ApprovalManager`, sensitive tool intercepts, and asynchronous decision resolution. |
+| [**7. Multi-Agent Orchestration & Handoffs**](./07-multi-agent-orchestration.md) | `AgentTeam`, `Supervisor`, hierarchical agents, and dynamic tool handoff protocols. |
+| [**8. Middleware, Security & Caching**](./08-middleware-security-caching.md) | PII masking, semantic caching, token tracking, and AST security sandbox guardrails. |
+| [**9. MCP Transports, OAuth 2.1 & Connected Apps**](./09-mcp-and-connected-apps.md) | Streamable HTTP MCP, OAuth 2.1 PKCE, encrypted per-user token storage, and multi-tenant Connected Apps. |
 
 ---
 
@@ -43,4 +43,4 @@ graph TD
 2. **MCP & Multi-Tenant Connected Apps**: Connect to `stdio`, `sse`, and Streamable HTTP (`http`) MCP servers with OAuth 2.1 PKCE and encrypted per-user token isolation.
 3. **AST-Validated Dynamic Tooling**: Synthesize and execute dynamic Python tools safely in an isolated AST-verified runtime.
 4. **Human-in-the-Loop Guardrails**: Intercept sensitive tool calls for synchronous or asynchronous approval.
-5. **Cognitive Memory & RAG**: Dual-tier long-term memory (deterministic user profile + episodic vector store), session-isolated conversation history, and semantic retrieval.
+5. **Conversation Memory & RAG**: Session-isolated conversation history across In-Memory, File, SQLAlchemy, and MongoDB backends, plus semantic retrieval.

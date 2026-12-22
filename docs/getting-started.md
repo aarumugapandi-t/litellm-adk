@@ -74,17 +74,9 @@ if __name__ == "__main__":
 
 ---
 
-## 4. Visual Workflow Canvas & Prompt-to-Agent Studio
+## 4. Multi-Tenant MCP & Connected Apps
 
-The ADK includes a full visual canvas and autonomous agent synthesizer.
-
-To launch the web studio:
-```bash
-python -m litellm_adk.server
-```
-Visit `http://localhost:8000` to interact with:
-- The **"✨ Prompt to Agent"** modal to synthesize agents and tools from natural language.
-- Drag-and-drop workflow canvas with live WebSocket execution monitoring.
+To expose external MCP tools (OAuth 2.1, API keys, or custom `httpx.Auth`) per authenticated user with encrypted storage, configure `ConnectedAppsManager` and mount `create_connections_router(...)` into FastAPI—see [examples/connected_apps_server.py](../examples/connected_apps_server.py) and [09. MCP Transports, OAuth 2.1 & Connected Apps](./09-mcp-and-connected-apps.md).
 
 ---
 
@@ -93,4 +85,4 @@ Visit `http://localhost:8000` to interact with:
 - Explore the complete [Architecture Overview](./01-architecture-overview.md).
 - Learn about the [Agent Framework & Core Reasoning Loop](./03-agent-framework.md).
 - Discover how to build [Dynamic Tools & Safe Sandboxes](./04-tools-and-dynamic-tooling.md).
-- Read the [Workflow Orchestration Engine Guide](./06-workflow-orchestration-engine.md).
+- Read [Memory & Context Management](./05-memory-context-management.md).

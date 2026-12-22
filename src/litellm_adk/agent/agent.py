@@ -3,7 +3,7 @@
 import asyncio
 import inspect
 import os
-from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional, Set, Type, Union
+from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional, Type, Union
 import uuid
 from pydantic import BaseModel
 import yaml
@@ -13,15 +13,13 @@ from ..context.manager import ContextManager
 from ..context.policy import ContextPolicy
 from ..events.bus import EventBus
 from ..events.types import (
-    AgentErrorEvent, AgentFinished, AgentStarted, Event, HumanApprovalRequired,
-    TextDelta, ToolCallCompleted, ToolCallFailed, ToolCallStarted,
+    Event, HumanApprovalRequired, TextDelta, ToolCallCompleted, ToolCallStarted,
 )
 from ..human.approval import ApprovalManager, InMemoryApprovalManager
 from ..human.base import HumanInTheLoop
 from ..memory.base import BaseMemory
 from ..memory.conversation import ConversationMemory
 from ..memory.in_memory import InMemoryMemory
-from ..memory.long_term import LongTermMemory
 from ..memory.working import WorkingMemory
 from ..middleware.base import Middleware, MiddlewarePipeline
 from ..middleware.logging import LoggingMiddleware
@@ -103,7 +101,6 @@ class Agent:
         tools: Optional[List[Any]] = None,
         memory: Optional[BaseMemory] = None,
         working_memory: Optional[WorkingMemory] = None,
-        long_term_memory: Optional[LongTermMemory] = None,
         vector_store: Optional[VectorStore] = None,
         retriever: Optional[Retriever] = None,
         vector_search_threshold: Optional[float] = None,
@@ -138,7 +135,6 @@ class Agent:
         retrieval_tool_name: Optional[str] = None,
         retrieval_tool_description: Optional[str] = None,
         parallel_tool_calls: Optional[bool] = None,
-        episodic_memory: Optional[Any] = None,
         **kwargs: Any,
     ):
         # 1. Resolve configuration from model or explicit arguments
@@ -237,8 +233,6 @@ class Agent:
 
         # 3. Memory systems
         self.conversation_memory = ConversationMemory(backend=memory or InMemoryMemory())
-        self.long_term_memory = long_term_memory or LongTermMemory()
-        self.episodic_memory = episodic_memory
 
         # 4. Context management
         resolved_context_tokens = max_context_tokens or getattr(settings, "max_context_tokens", None)
@@ -673,13 +667,7 @@ class Agent:
         actual_user_id: Optional[str],
         target_session: Any,
     ) -> tuple[Optional[List[Dict[str, Any]]], ToolExecutor]:
-        """Builds run-scoped tool definitions and an isolated ToolExecutor when per-user or ad-hoc tools exist."""
-        if self.episodic_memory is not None and not any(
-            tool.name == "recall_past_episodes" for tool in self.tool_registry.list_tools()
-        ):
-            from ..memory.episodic import RecallEpisodicMemoryTool
-            self.tool_registry.register_tool(RecallEpisodicMemoryTool(self.episodic_memory, self.name))
-
+        """Builds run-scoped tool definitions and an isolated ToolExecutor without mutating shared tool_registry."""
         if self.connected_apps is None and not runtime_tools:
             return (self.tools or None), self.tool_executor
 
@@ -780,137 +768,25 @@ class Agent:
             if self.retriever and isinstance(prompt, str) and self.retrieval_mode in ("pipeline", "both"):
                 retrieved_docs = await self.retriever.retrieve_context(prompt, history=history)
 
-            # Retrieve long-term cognitive memory based on the configured retrieval mode.
-            retrieval_mode = getattr(self.context_manager.policy, "memory_retrieval_mode", "static")
-            mem_query = prompt if isinstance(prompt, str) else str(prompt)
-            if history and isinstance(prompt, str):
-                from ..memory.query_rewriter import ContextualQueryRewriter
-                if ContextualQueryRewriter.is_anaphoric_or_brief(prompt):
-                    mem_query = await ContextualQueryRewriter.rewrite_query(
-                        current_query=prompt,
-                        conversation_history=history,
-                        model=getattr(self, "model", None),
-                    )
-
-            memories: List[str] = []
-            memory_retriever_fn = None
-
-            if retrieval_mode == "static":
-                # Keep profile facts in the memory block. Episodic recall uses a
-                # dedicated tool when the episodic service is configured.
-                if self.episodic_memory is not None and hasattr(self.long_term_memory, "get_profile"):
-                    profile = await self.long_term_memory.get_profile(actual_user_id, query=mem_query)
-                    memories = [f"{key}: {value}" for key, value in profile.items()]
-                elif hasattr(self.long_term_memory, "retrieve_user_context"):
-                    memories = await self.long_term_memory.retrieve_user_context(
-                        user_id=actual_user_id, query=mem_query
-                    )
-                else:
-                    memories = await self.long_term_memory.retrieve_relevant_facts(mem_query)
-
-            elif retrieval_mode in ("dynamic", "per_iteration"):
-                # Only always_include_keys (pinned) attributes go into the system prompt.
-                # Episodic context is NOT pre-fetched into the static snapshot.
-                if hasattr(self.long_term_memory, "get_pinned_profile"):
-                    pinned = await self.long_term_memory.get_pinned_profile(user_id=actual_user_id)
-                else:
-                    pinned = {}
-                memories = [f"{k}: {v}" for k, v in pinned.items()]
-
-                if retrieval_mode == "dynamic":
-                    # Auto-register RecallMemoryTool for this turn so the model can pull
-                    # episodic context on-demand without it leaking into the system prompt.
-                    if self.episodic_memory is None:
-                        from ..memory.tools import RecallMemoryTool
-                        recall_tool_name = "recall_memory"
-                        existing_names = {t.name for t in self.tool_registry.list_tools()}
-                        if recall_tool_name not in existing_names:
-                            recall_tool = RecallMemoryTool(memory=self.long_term_memory)
-                            self.tool_registry.register_tool(recall_tool)
-
-                elif retrieval_mode == "per_iteration":
-                    # Build the async retriever callable that the loop will call each iteration
-                    async def _episodic_retriever(query: str) -> List[str]:
-                        if self.episodic_memory is None and hasattr(self.long_term_memory, "search_episodic_memory"):
-                            # The user query is constant for this run. Reuse the
-                            # contextual rewrite computed before entering the loop.
-                            search_q = mem_query if isinstance(prompt, str) and query == prompt else query
-                            results = await self.long_term_memory.search_episodic_memory(
-                                user_id=actual_user_id,
-                                query=search_q,
-                                limit=5,
-                            )
-                            memory_items = [
-                                str(r) if str(r).strip().casefold().startswith("past context:")
-                                else f"Past Context: {r}" for r in results
-                            ]
-                        else:
-                            memory_items = []
-                        return memory_items
-
-                    memory_retriever_fn = _episodic_retriever
-
-            else:
-                # Unknown mode: fall back to static for safety
-                if self.episodic_memory is not None and hasattr(self.long_term_memory, "get_profile"):
-                    profile = await self.long_term_memory.get_profile(actual_user_id, query=mem_query)
-                    memories = [f"{key}: {value}" for key, value in profile.items()]
-                elif hasattr(self.long_term_memory, "retrieve_user_context"):
-                    memories = await self.long_term_memory.retrieve_user_context(
-                        user_id=actual_user_id, query=mem_query
-                    )
-
             # Collect tools (isolated per-run registry when connected_apps or runtime tools are used)
             tool_defs, run_tool_executor = await self._prepare_run_tools(
                 tools, actual_user_id, target_session
             )
             resp_model = response_model or self.response_model
 
-            trace_id = str(uuid.uuid4())
-            try:
-                result = await self.loop.run(
-                    prompt=prompt,
-                    session_id=actual_session_id,
-                    system_prompt=self.system_prompt,
-                    conversation_history=history,
-                    images=processed_images,
-                    developer_prompt=self.developer_prompt,
-                    long_term_memories=memories,
-                    retrieved_documents=retrieved_docs,
-                    response_model=resp_model,
-                    tools=tool_defs,
-                    agent_name=self.name,
-                    memory_retriever=memory_retriever_fn,
-                    memory_retrieval_mode=retrieval_mode,
-                    run_id=trace_id,
-                    tool_executor=run_tool_executor,
-                )
-                trace_id = result.run_id or trace_id
-            except Exception as exc:
-                if self.episodic_memory is not None:
-                    try:
-                        captured = await self.episodic_memory.capture_run(
-                            trace_id=trace_id, user_id=str(actual_user_id or "__anonymous__"),
-                            agent_id=self.name, session_id=actual_session_id,
-                            prompt=prompt if isinstance(prompt, str) else str(prompt), error=str(exc),
-                        )
-                        if captured:
-                            self.episodic_memory.start_worker()
-                    except Exception as capture_exc:
-                        adk_logger.warning("Could not capture failed episodic trace: %s", capture_exc)
-                raise
-
-            if self.episodic_memory is not None:
-                try:
-                    captured = await self.episodic_memory.capture_run(
-                        trace_id=trace_id, user_id=str(actual_user_id or "__anonymous__"),
-                        agent_id=self.name, session_id=actual_session_id,
-                        prompt=prompt if isinstance(prompt, str) else str(prompt), result=result,
-                    )
-                    if captured:
-                        self.episodic_memory.start_worker()
-                except Exception as exc:
-                    adk_logger.warning("Could not capture episodic trace: %s", exc)
+            result = await self.loop.run(
+                prompt=prompt,
+                session_id=actual_session_id,
+                system_prompt=self.system_prompt,
+                conversation_history=history,
+                images=processed_images,
+                developer_prompt=self.developer_prompt,
+                retrieved_documents=retrieved_docs,
+                response_model=resp_model,
+                tools=tool_defs,
+                agent_name=self.name,
+                tool_executor=run_tool_executor,
+            )
 
             # Sync back updated messages to conversation memory atomically
             if hasattr(self.conversation_memory, "replace_messages"):
@@ -920,21 +796,6 @@ class Agent:
             else:
                 await self.conversation_memory.backend.clear(actual_session_id)
                 await self.conversation_memory.backend.add_messages(actual_session_id, history)
-
-            # Post-turn automated memory extraction if enabled in policy
-            mem_policy = getattr(self.long_term_memory, "episodic_policy", None)
-            if self.episodic_memory is None and mem_policy and getattr(mem_policy, "automatic_memory_extraction", False):
-                from ..memory.extractor import MemoryExtractor
-                extractor = MemoryExtractor(memory=self.long_term_memory, model=getattr(self, "model", None))
-                prompt_text = prompt if isinstance(prompt, str) else str(prompt)
-                asst_resp = getattr(result, "content", None)
-                asyncio.create_task(
-                    extractor.extract_from_turn(
-                        user_id=actual_user_id,
-                        user_prompt=prompt_text,
-                        assistant_response=asst_resp,
-                    )
-                )
 
             # Update cumulative spend and token tracking
             self.total_cost_usd += getattr(result, "cost_usd", 0.0)
@@ -1087,75 +948,10 @@ class Agent:
             if self.retriever and isinstance(prompt, str) and self.retrieval_mode in ("pipeline", "both"):
                 retrieved_docs = await self.retriever.retrieve_context(prompt, history=history)
 
-            retrieval_mode = getattr(self.context_manager.policy, "memory_retrieval_mode", "static")
-            mem_query = prompt if isinstance(prompt, str) else str(prompt)
-            if history and isinstance(prompt, str):
-                from ..memory.query_rewriter import ContextualQueryRewriter
-                if ContextualQueryRewriter.is_anaphoric_or_brief(prompt):
-                    mem_query = await ContextualQueryRewriter.rewrite_query(
-                        current_query=prompt,
-                        conversation_history=history,
-                        model=getattr(self, "model", None),
-                    )
-
-            memory_retriever_fn = None
-            if retrieval_mode == "static":
-                if self.episodic_memory is not None and hasattr(self.long_term_memory, "get_profile"):
-                    profile = await self.long_term_memory.get_profile(actual_user_id, query=mem_query)
-                    memories = [f"{key}: {value}" for key, value in profile.items()]
-                elif hasattr(self.long_term_memory, "retrieve_user_context"):
-                    memories = await self.long_term_memory.retrieve_user_context(
-                        user_id=actual_user_id, query=mem_query
-                    )
-                else:
-                    memories = await self.long_term_memory.retrieve_relevant_facts(mem_query)
-            elif retrieval_mode in ("dynamic", "per_iteration"):
-                if hasattr(self.long_term_memory, "get_pinned_profile"):
-                    pinned = await self.long_term_memory.get_pinned_profile(user_id=actual_user_id)
-                else:
-                    pinned = {}
-                memories = [f"{k}: {v}" for k, v in pinned.items()]
-
-                if retrieval_mode == "dynamic":
-                    if self.episodic_memory is None:
-                        from ..memory.tools import RecallMemoryTool
-                        if not any(t.name == "recall_memory" for t in self.tool_registry.list_tools()):
-                            self.tool_registry.register_tool(RecallMemoryTool(memory=self.long_term_memory))
-                else:
-                    async def _episodic_retriever(query: str) -> List[str]:
-                        if self.episodic_memory is not None or not hasattr(self.long_term_memory, "search_episodic_memory"):
-                            return []
-                        search_q = mem_query if isinstance(prompt, str) and query == prompt else query
-                        results = await self.long_term_memory.search_episodic_memory(
-                            user_id=actual_user_id, query=search_q, limit=5
-                        )
-                        return [
-                            str(r) if str(r).strip().casefold().startswith("past context:")
-                            else f"Past Context: {r}" for r in results
-                        ]
-
-                    memory_retriever_fn = _episodic_retriever
-            else:
-                if self.episodic_memory is not None and hasattr(self.long_term_memory, "get_profile"):
-                    profile = await self.long_term_memory.get_profile(actual_user_id, query=mem_query)
-                    memories = [f"{key}: {value}" for key, value in profile.items()]
-                elif hasattr(self.long_term_memory, "retrieve_user_context"):
-                    memories = await self.long_term_memory.retrieve_user_context(
-                        user_id=actual_user_id, query=mem_query
-                    )
-                else:
-                    memories = await self.long_term_memory.retrieve_relevant_facts(mem_query)
-
             tool_defs, run_tool_executor = await self._prepare_run_tools(
                 tools, actual_user_id, target_session
             )
             resp_model = response_model or self.response_model
-
-            stream_trace_id: Optional[str] = None
-            stream_output = ""
-            stream_error: Optional[str] = None
-            stream_tool_calls: List[Dict[str, Any]] = []
-            stream_tool_args: Dict[str, Dict[str, Any]] = {}
 
             try:
                 async for event in self.loop.stream(
@@ -1165,31 +961,12 @@ class Agent:
                     conversation_history=history,
                     images=processed_images,
                     developer_prompt=self.developer_prompt,
-                    long_term_memories=memories,
                     retrieved_documents=retrieved_docs,
                     response_model=resp_model,
                     tools=tool_defs,
                     agent_name=self.name,
-                    memory_retriever=memory_retriever_fn,
-                    memory_retrieval_mode=retrieval_mode,
                     tool_executor=run_tool_executor,
                 ):
-                    if isinstance(event, AgentStarted):
-                        stream_trace_id = event.run_id
-                    elif isinstance(event, AgentFinished):
-                        stream_trace_id = event.run_id or stream_trace_id
-                        stream_output = event.output
-                    elif isinstance(event, AgentErrorEvent):
-                        stream_trace_id = event.run_id or stream_trace_id
-                        stream_error = event.error
-                    elif isinstance(event, ToolCallStarted):
-                        stream_tool_args[event.tool_call_id] = event.arguments
-                    elif isinstance(event, ToolCallCompleted):
-                        stream_tool_calls.append({"name": event.tool_name,
-                            "arguments": stream_tool_args.get(event.tool_call_id, {}), "result": event.result})
-                    elif isinstance(event, ToolCallFailed):
-                        stream_tool_calls.append({"name": event.tool_name,
-                            "arguments": stream_tool_args.get(event.tool_call_id, {}), "error": event.error})
                     if stream_events:
                         if isinstance(event, TextDelta):
                             yield {"type": "content", "delta": event.delta}
@@ -1215,21 +992,6 @@ class Agent:
                             yield {"type": event.type, **getattr(event, "data", {})}
                     else:
                         yield event
-                if self.episodic_memory is not None and stream_trace_id:
-                    from types import SimpleNamespace
-                    try:
-                        captured = await self.episodic_memory.capture_run(
-                            trace_id=stream_trace_id, user_id=str(actual_user_id or "__anonymous__"),
-                            agent_id=self.name, session_id=actual_session_id,
-                            prompt=prompt if isinstance(prompt, str) else str(prompt),
-                            result=SimpleNamespace(text=stream_output, tool_calls=stream_tool_calls, status="completed")
-                            if stream_error is None else None,
-                            error=stream_error,
-                        )
-                        if captured:
-                            self.episodic_memory.start_worker()
-                    except Exception as exc:
-                        adk_logger.warning("Could not capture streamed episodic trace: %s", exc)
             finally:
                 try:
                     if hasattr(self.conversation_memory, "replace_messages"):
@@ -1327,22 +1089,9 @@ class Agent:
         cfg = AgentConfig.from_yaml(yaml_content_or_path)
         return cls(config=cfg, **kwargs)
 
-    async def consolidate_memory(self, user_id: Optional[str] = None, archive_stale_days: float = 30.0) -> Dict[str, Any]:
-        """Consolidates long-term memory for a user, deduplicating profile attributes
-        and archiving low-utility, stale episodic memories."""
-        if not self.long_term_memory:
-            return {"status": "skipped", "reason": "no_long_term_memory"}
-        from ..memory.consolidator import MemoryConsolidator
-        from ..session.session import current_user_id
-        uid = str(user_id or current_user_id.get() or "__global__")
-        consolidator = MemoryConsolidator(self.long_term_memory)
-        return await consolidator.consolidate_memories(uid, archive_stale_days=archive_stale_days)
-
     async def aclose(self) -> None:
         """Closes model client connections, MCP servers, and memory resources."""
         await self.close_mcp_servers()
-        if self.episodic_memory is not None:
-            await self.episodic_memory.close()
         await self.model.aclose()
         if hasattr(self.conversation_memory, "close"):
             await self.conversation_memory.close()

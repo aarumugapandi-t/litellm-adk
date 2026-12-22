@@ -1,6 +1,6 @@
 # Agent Framework & Core Reasoning Loop
 
-The **Agent Core** (`src/litellm_adk/agent/`) is the central cognitive engine of the ADK. It manages multi-turn tool-calling loops, context window compaction, lifecycle events, and structured schema extraction.
+The **Agent Core** (`src/litellm_adk/agent/`) is the central orchestration and reasoning engine of the ADK. It manages multi-turn tool-calling loops, context window compaction, lifecycle events, and structured schema extraction.
 
 ---
 
@@ -73,7 +73,7 @@ graph TD
 ```
 
 ### Turn Lifecycle Steps:
-1. **Context Prep & Assembly**: Gathers conversation history, user profile attributes, episodic memories, and retrieved documents. The Context Manager formats the payload according to configured memory placement and compacts messages if context exceeds the token budget.
+1. **Context Prep & Assembly**: Gathers conversation history and retrieved RAG documents. The Context Manager formats the payload according to configured context placement and compacts messages if context exceeds the token budget.
 2. **Model Call**: Dispatches prompt and active OpenAPI tool definitions to LiteLLM.
 3. **Tool Execution**:
    - If the model returns `tool_calls`, arguments are parsed and validated against the tool's schema.

@@ -29,9 +29,7 @@ from litellm_adk import (
     LiteLLMAgent,
     LiteLLMModel,
     LoggingMiddleware,
-    LongTermMemory,
     MaxIterationsError,
-    MemoryPolicy,
     MiddlewarePipeline,
     ModelConfig,
     ModelResponse,
@@ -186,21 +184,6 @@ def test_working_memory():
     wm.clear()
     assert wm.current_task is None
     assert len(wm.plan) == 0
-
-
-def test_long_term_memory():
-    ltm = LongTermMemory()
-    loop = asyncio.new_event_loop()
-    try:
-        loop.run_until_complete(ltm.add_fact("user_style", "Prefers concise bullet points"))
-        fact = loop.run_until_complete(ltm.get_fact("user_style"))
-        assert fact == "Prefers concise bullet points"
-
-        results = loop.run_until_complete(ltm.retrieve_relevant_facts("bullet points style"))
-        assert len(results) > 0
-        assert "user_style" in results[0]
-    finally:
-        loop.close()
 
 
 # ---------------------------------------------------------------------------

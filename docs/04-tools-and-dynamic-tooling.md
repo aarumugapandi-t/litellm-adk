@@ -202,7 +202,7 @@ For multi-user web/API applications where each user must authorize and access on
 - **Run-Scoped Isolation in `Agent`**: Pass `connected_apps=manager` to `Agent` (or `AgentConfig`) and invoke with `user_id=...` / `Session(user_id=...)`. Only that user's `"connected"` apps are resolved into a per-run `ToolRegistry` and `ToolExecutor`, leaving `agent.tool_registry` isolated across concurrent users.
 - **`create_connections_router(manager)`**: Optional FastAPI router (`litellm_adk.create_connections_router` / `litellm_adk.tools.connected_apps_router`) for listing, connecting, OAuth callback handling, and disconnecting apps per user.
 
-For full architectural diagrams, sequence flows, and API walkthroughs, see [**13. MCP Transports, OAuth 2.1 & Connected Apps**](./13-mcp-and-connected-apps.md).
+For full architectural diagrams, sequence flows, and API walkthroughs, see [**09. MCP Transports, OAuth 2.1 & Connected Apps**](./09-mcp-and-connected-apps.md).
 
 
 

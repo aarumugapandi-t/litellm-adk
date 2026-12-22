@@ -25,7 +25,13 @@ from .mcp_auth import (
     create_mcp_oauth_provider,
 )
 from .mcp_store import (
+    AESGCMEncryptor,
     ConnectionBackend,
+    CustomConnectionStore,
+    EncryptedConnectionBackend,
+    EncryptedConnectionEnvelope,
+    EncryptedOAuthStateEnvelope,
+    EncryptorProtocol,
     MemoryConnectionBackend,
     OAuthPendingState,
     RedisConnectionBackend,
@@ -36,14 +42,16 @@ from .mcp_store import (
 )
 from .connected_apps import (
     AppNotConnectedError,
+    ConnectedAppConfigError,
     ConnectedAppSpec,
     ConnectedAppsManager,
     ConnectStartResult,
     OAuthStateError,
     UserConnectionInfo,
+    UserScopedCredentialAuth,
     UserScopedOAuthAuth,
 )
-from .connected_apps_router import create_connections_router
+from .connected_apps_router import create_connections_router, mount_connected_apps
 from .permissions import ToolPermission
 from .registry import ToolRegistry, tool_registry
 
@@ -73,7 +81,13 @@ __all__ = [
     "discover_sse_mcp_tools",
     "discover_http_mcp_tools",
     "TokenEncryptor",
+    "AESGCMEncryptor",
+    "EncryptorProtocol",
     "ConnectionBackend",
+    "CustomConnectionStore",
+    "EncryptedConnectionBackend",
+    "EncryptedConnectionEnvelope",
+    "EncryptedOAuthStateEnvelope",
     "MemoryConnectionBackend",
     "SQLAlchemyConnectionBackend",
     "RedisConnectionBackend",
@@ -84,10 +98,13 @@ __all__ = [
     "ConnectedAppsManager",
     "ConnectStartResult",
     "UserConnectionInfo",
+    "UserScopedCredentialAuth",
     "UserScopedOAuthAuth",
     "AppNotConnectedError",
+    "ConnectedAppConfigError",
     "OAuthStateError",
     "create_connections_router",
+    "mount_connected_apps",
 ]
 
 
