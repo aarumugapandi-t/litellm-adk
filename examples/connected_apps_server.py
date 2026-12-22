@@ -74,8 +74,8 @@ apps_manager = ConnectedAppsManager(
             transport="http",
             auth_type="oauth2",
             # X does not support Dynamic Client Registration; register an OAuth 2.0 app at https://developer.x.com/
-            client_id="aDVhQlhOZzRYdVFMZkY3RXZVS1o6MTpjaQ",
-            client_secret="1BIBWD-qDPHIH_mDMc2_qaVnQ17GaZZQAWxU-Mz1sbT4jkBEcX",
+            client_id="client_id",
+            client_secret="secret_id",
             scopes=os.getenv("X_SCOPES", "tweet.read users.read offline.access"),
             redirect_uri=os.getenv(
                 "X_REDIRECT_URI",
